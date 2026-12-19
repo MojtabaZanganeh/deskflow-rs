@@ -6,8 +6,8 @@ use deskflow_rs_protocol::{AppConfig, AppRole, LanguageSyncMode, ScreenLayout};
 use egui::{CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, TextEdit, Ui, Vec2};
 
 use crate::theme::{
-    card, card_accent, draw_logo, keycap, metric_card, primary_button, status_pill, toggle_switch,
-    Palette,
+    card, card_accent, compact_badge, draw_logo, draw_nav_icon, keycap, metric_card,
+    primary_button, secondary_button, status_pill, toggle_switch, Palette,
 };
 use crate::topology_ui::draw_topology_canvas;
 use crate::tray::{TrayEvent, TrayHandle};
@@ -32,13 +32,13 @@ impl NavTab {
         }
     }
 
-    fn icon(self) -> &'static str {
+    fn icon_kind(self) -> u8 {
         match self {
-            Self::Overview => "◈",
-            Self::Screens => "⊞",
-            Self::Language => "⇄",
-            Self::Settings => "⚙",
-            Self::Logs => "≡",
+            Self::Overview => 0,
+            Self::Screens => 1,
+            Self::Language => 2,
+            Self::Settings => 3,
+            Self::Logs => 4,
         }
     }
 }
@@ -126,14 +126,23 @@ impl DeskflowApp {
         if self.engine.is_running() {
             self.engine.stop();
         } else {
-            if let Ok(p) = self.port_text.trim().parse::<u16>() {
-                if p > 0 {
-                    self.config.port = p;
-                }
-            }
-            let _ = self.config.save_to(&AppConfig::default_path());
-            self.engine.start(self.config.clone());
+            self.start_engine_with_saved_port();
         }
+    }
+
+    fn restart_engine(&mut self) {
+        self.engine.stop();
+        self.start_engine_with_saved_port();
+    }
+
+    fn start_engine_with_saved_port(&mut self) {
+        if let Ok(p) = self.port_text.trim().parse::<u16>() {
+            if p > 0 {
+                self.config.port = p;
+            }
+        }
+        let _ = self.config.save_to(&AppConfig::default_path());
+        self.engine.start(self.config.clone());
     }
 }
 
@@ -237,8 +246,8 @@ impl DeskflowApp {
                         .color(Palette::TEXT_PRIMARY),
                 );
                 ui.label(
-                    RichText::new("v0.1 • Rust Edition")
-                        .size(10.5)
+                    RichText::new("v0.1")
+                        .size(11.0)
                         .color(Palette::TEXT_MUTED),
                 );
             });
@@ -247,11 +256,17 @@ impl DeskflowApp {
         ui.add_space(18.0);
 
         // Live status mini-card
-        let state_color = match snap.run_state {
-            RunState::Connected | RunState::Listening => Palette::EMERALD,
-            RunState::Connecting | RunState::Reconnecting | RunState::Starting => Palette::AMBER,
-            RunState::Error => Palette::ROSE,
-            RunState::Stopped => Palette::TEXT_MUTED,
+        let (state_label, state_color, is_pulsing) = if snap.is_paused && snap.run_state.is_active()
+        {
+            ("Paused", Palette::AMBER, false)
+        } else {
+            let color = match snap.run_state {
+                RunState::Connected | RunState::Listening => Palette::EMERALD,
+                RunState::Connecting | RunState::Reconnecting | RunState::Starting => Palette::AMBER,
+                RunState::Error => Palette::ROSE,
+                RunState::Stopped => Palette::TEXT_MUTED,
+            };
+            (snap.run_state.label(), color, snap.run_state.is_active())
         };
         Frame::new()
             .fill(Palette::BG_CARD)
@@ -262,13 +277,9 @@ impl DeskflowApp {
                 ui.set_width(ui.available_width());
                 status_pill(
                     ui,
-                    snap.run_state.label(),
+                    state_label,
                     state_color,
-                    if snap.run_state.is_active() {
-                        pulse_phase
-                    } else {
-                        -1.0
-                    },
+                    if is_pulsing { pulse_phase } else { -1.0 },
                 );
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -342,7 +353,8 @@ impl DeskflowApp {
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(nav.icon()).size(14.0).color(text_color));
+                        draw_nav_icon(ui, nav.icon_kind(), text_color);
+                        ui.add_space(4.0);
                         ui.label(RichText::new(nav.label()).size(13.0).strong().color(text_color));
                     });
                 })
@@ -424,32 +436,57 @@ impl DeskflowApp {
                 let (btn_label, btn_color) = if running {
                     (
                         match self.config.role {
-                            AppRole::Server => "■  Stop Server",
-                            AppRole::Client => "■  Disconnect",
+                            AppRole::Server => "Stop Server",
+                            AppRole::Client => "Disconnect",
                         },
                         Palette::ROSE,
                     )
                 } else {
                     (
                         match self.config.role {
-                            AppRole::Server => "▶  Start Server",
-                            AppRole::Client => "▶  Connect",
+                            AppRole::Server => "Start Server",
+                            AppRole::Client => "Connect",
                         },
                         Palette::CYAN,
                     )
                 };
 
-                if primary_button(ui, btn_label, btn_color, Vec2::new(148.0, 38.0)).clicked() {
+                if primary_button(ui, btn_label, btn_color, Vec2::new(132.0, 38.0)).clicked() {
                     self.toggle_engine();
                 }
 
-                if running && self.config.role == AppRole::Server {
-                    if ui.button("Pause").clicked() {
-                        self.engine.send_command(EngineCommand::TogglePause);
+                if running {
+                    if secondary_button(ui, "Restart", Palette::CYAN, Vec2::new(88.0, 38.0))
+                        .clicked()
+                    {
+                        self.restart_engine();
                     }
-                    if snap.active_screen != self.config.screen_name {
-                        if ui.button("Return Home").clicked() {
-                            self.engine.send_command(EngineCommand::ReturnToServer);
+
+                    if self.config.role == AppRole::Server {
+                        let (pause_lbl, pause_accent) = if snap.is_paused {
+                            ("Resume", Palette::EMERALD)
+                        } else {
+                            ("Pause", Palette::AMBER)
+                        };
+                        if secondary_button(ui, pause_lbl, pause_accent, Vec2::new(84.0, 38.0))
+                            .clicked()
+                        {
+                            self.engine.send_command(EngineCommand::TogglePause);
+                        }
+
+                        if snap.is_paused {
+                            status_pill(ui, "PAUSED", Palette::AMBER, -1.0);
+                        } else if snap.active_screen != self.config.screen_name {
+                            if secondary_button(
+                                ui,
+                                "Home",
+                                Palette::VIOLET,
+                                Vec2::new(72.0, 38.0),
+                            )
+                            .clicked()
+                            {
+                                self.engine.send_command(EngineCommand::ReturnToServer);
+                            }
                         }
                     }
                 }
@@ -462,7 +499,7 @@ impl DeskflowApp {
         if let Some(err) = &snap.error_message {
             card_accent(ui, Palette::ROSE, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("⚠").size(16.0).color(Palette::ROSE));
+                    ui.label(RichText::new("!").size(16.0).strong().color(Palette::ROSE));
                     ui.label(RichText::new(err).color(Palette::ROSE).strong());
                 });
             });
@@ -522,74 +559,80 @@ impl DeskflowApp {
                 });
             });
 
-            ui.add_space(14.0);
+            ui.add_space(16.0);
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.label(
                         RichText::new("Screen Name")
-                            .size(11.5)
+                            .size(12.0)
+                            .strong()
                             .color(Palette::TEXT_SECONDARY),
                     );
+                    ui.add_space(4.0);
                     ui.add(
                         TextEdit::singleline(&mut self.config.screen_name)
-                            .desired_width(180.0),
+                            .desired_width(240.0)
+                            .min_size(Vec2::new(220.0, 36.0))
+                            .margin(Margin::symmetric(12, 8))
+                            .font(egui::FontId::proportional(13.5)),
                     );
                 });
 
-                ui.add_space(10.0);
+                ui.add_space(14.0);
 
                 if self.config.role == AppRole::Server {
                     ui.vertical(|ui| {
                         ui.label(
                             RichText::new("Listen Address")
-                                .size(11.5)
+                                .size(12.0)
+                                .strong()
                                 .color(Palette::TEXT_SECONDARY),
                         );
+                        ui.add_space(4.0);
                         ui.add(
                             TextEdit::singleline(&mut self.config.bind_addr)
-                                .desired_width(180.0),
+                                .desired_width(220.0)
+                                .min_size(Vec2::new(200.0, 36.0))
+                                .margin(Margin::symmetric(12, 8))
+                                .font(egui::FontId::proportional(13.5)),
                         );
                     });
                 } else {
                     ui.vertical(|ui| {
                         ui.label(
                             RichText::new("Server IP / Hostname")
-                                .size(11.5)
+                                .size(12.0)
+                                .strong()
                                 .color(Palette::TEXT_SECONDARY),
                         );
+                        ui.add_space(4.0);
                         ui.add(
                             TextEdit::singleline(&mut self.config.server_addr)
-                                .desired_width(180.0),
+                                .desired_width(220.0)
+                                .min_size(Vec2::new(200.0, 36.0))
+                                .margin(Margin::symmetric(12, 8))
+                                .font(egui::FontId::proportional(13.5)),
                         );
                     });
                 }
-
-                ui.add_space(10.0);
-
-                ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new("Port")
-                            .size(11.5)
-                            .color(Palette::TEXT_SECONDARY),
-                    );
-                    ui.add(TextEdit::singleline(&mut self.port_text).desired_width(86.0));
-                });
 
                 ui.add_space(14.0);
 
                 ui.vertical(|ui| {
                     ui.label(
-                        RichText::new("Language Sync")
-                            .size(11.5)
+                        RichText::new("Port")
+                            .size(12.0)
+                            .strong()
                             .color(Palette::TEXT_SECONDARY),
                     );
-                    ui.add_space(2.0);
-                    let mode_color = match self.config.language_sync_mode {
-                        LanguageSyncMode::Bidirectional => Palette::CYAN,
-                        LanguageSyncMode::Disabled => Palette::TEXT_MUTED,
-                        _ => Palette::AMBER,
-                    };
-                    status_pill(ui, self.config.language_sync_mode.label(), mode_color, -1.0);
+                    ui.add_space(4.0);
+                    ui.add(
+                        TextEdit::singleline(&mut self.port_text)
+                            .desired_width(110.0)
+                            .min_size(Vec2::new(100.0, 36.0))
+                            .margin(Margin::symmetric(12, 8))
+                            .font(egui::FontId::proportional(13.5)),
+                    );
                 });
             });
         });
@@ -743,11 +786,10 @@ impl DeskflowApp {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        status_pill(
+                                        compact_badge(
                                             ui,
                                             layout_short_code(peer.active_lang),
                                             Palette::CYAN,
-                                            -1.0,
                                         );
                                         if let Some(rtt) = peer.rtt_ms {
                                             ui.label(
@@ -775,49 +817,6 @@ impl DeskflowApp {
     }
 
     fn render_language(&mut self, ui: &mut Ui, snap: &EngineSnapshot) {
-        // Hero keycap diagram
-        card_accent(ui, Palette::CYAN, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.horizontal(|ui| {
-                        keycap(ui, "Alt", Palette::CYAN);
-                        ui.label(
-                            RichText::new("+")
-                                .size(18.0)
-                                .strong()
-                                .color(Palette::TEXT_MUTED),
-                        );
-                        keycap(ui, "Shift", Palette::VIOLET);
-                        ui.add_space(12.0);
-                        ui.label(
-                            RichText::new("⇄")
-                                .size(24.0)
-                                .strong()
-                                .color(Palette::EMERALD),
-                        );
-                        ui.add_space(12.0);
-                        status_pill(
-                            ui,
-                            layout_short_code(snap.local_active_lang),
-                            Palette::CYAN,
-                            -1.0,
-                        );
-                    });
-                    ui.add_space(8.0);
-                    ui.label(
-                        RichText::new(
-                            "Detects Left/Right Alt+Shift in either press order on BOTH Windows PCs, ignores Alt+Shift+Tab, prevents echo ping-pong loops, and applies WM_INPUTLANGCHANGEREQUEST directly to the focused child window.",
-                        )
-                        .size(12.0)
-                        .color(Palette::TEXT_SECONDARY),
-                    );
-                });
-            });
-        });
-
-        ui.add_space(14.0);
-
         // Mode selector cards
         card(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -852,15 +851,18 @@ impl DeskflowApp {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(if selected { "●" } else { "○" })
-                                    .size(14.0)
-                                    .color(if selected {
-                                        Palette::CYAN
-                                    } else {
-                                        Palette::TEXT_MUTED
-                                    }),
-                            );
+                            let (dot_r, _) =
+                                ui.allocate_exact_size(Vec2::splat(14.0), egui::Sense::hover());
+                            if selected {
+                                ui.painter()
+                                    .circle_filled(dot_r.center(), 5.0, Palette::CYAN);
+                            } else {
+                                ui.painter().circle_stroke(
+                                    dot_r.center(),
+                                    5.0,
+                                    Stroke::new(1.5, Palette::TEXT_MUTED),
+                                );
+                            }
                             ui.vertical(|ui| {
                                 ui.label(
                                     RichText::new(mode.label())
@@ -937,7 +939,7 @@ impl DeskflowApp {
                         .color(Palette::TEXT_PRIMARY),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("↻ Refresh").clicked() {
+                    if ui.button("Refresh").clicked() {
                         self.engine.refresh_local_languages();
                     }
                     if ui.button("Test Cycle Both PCs").clicked() {
@@ -982,12 +984,9 @@ impl DeskflowApp {
                                         .color(Palette::CYAN),
                                 );
                                 ui.label(
-                                    RichText::new(format!(
-                                        "{} (0x{:04X})",
-                                        lang.display_name, lang.lang_id
-                                    ))
-                                    .size(12.0)
-                                    .color(Palette::TEXT_PRIMARY),
+                                    RichText::new(&lang.display_name)
+                                        .size(12.5)
+                                        .color(Palette::TEXT_PRIMARY),
                                 );
                             });
                         })
@@ -1032,18 +1031,18 @@ impl DeskflowApp {
                                 .size(12.0)
                                 .color(Palette::TEXT_SECONDARY),
                         );
-                        ui.label(RichText::new("→").color(Palette::CYAN));
-                        status_pill(
+                        ui.label(RichText::new("->").color(Palette::CYAN));
+                        compact_badge(
                             ui,
-                            &format!("{} (0x{:04X})", ev.short_code, ev.lang_id),
+                            &ev.short_code,
                             if ev.applied_ok {
                                 Palette::EMERALD
                             } else {
                                 Palette::AMBER
                             },
-                            -1.0,
                         );
                     });
+                    ui.add_space(3.0);
                 }
             }
         });

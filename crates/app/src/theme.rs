@@ -98,6 +98,102 @@ pub fn card_accent(ui: &mut Ui, accent: Color32, add_contents: impl FnOnce(&mut 
         .show(ui, add_contents);
 }
 
+/// Draws a compact inline pill badge (no pulsing dot, tight height for table/timeline rows).
+pub fn compact_badge(ui: &mut Ui, label: &str, color: Color32) {
+    let bg = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 38);
+    let border = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 120);
+    Frame::new()
+        .fill(bg)
+        .corner_radius(CornerRadius::same(6))
+        .stroke(Stroke::new(1.0, border))
+        .inner_margin(Margin::symmetric(8, 2))
+        .show(ui, |ui| {
+            ui.label(RichText::new(label).size(11.0).strong().color(color));
+        });
+}
+
+/// Crisp vector navigation icon rendered via `egui::Painter` (never shows missing-glyph boxes).
+pub fn draw_nav_icon(ui: &mut Ui, kind: u8, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+    let p = ui.painter();
+    let c = rect.center();
+    let stroke = Stroke::new(1.5, color);
+
+    match kind {
+        0 => {
+            // Overview: 2x2 rounded grid tiles
+            let s = 5.0;
+            let g = 1.5;
+            for (dx, dy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                let r = Rect::from_center_size(
+                    egui::pos2(c.x + dx * (s * 0.5 + g * 0.5), c.y + dy * (s * 0.5 + g * 0.5)),
+                    Vec2::splat(s),
+                );
+                p.rect_stroke(r, CornerRadius::same(1), stroke, StrokeKind::Inside);
+            }
+        }
+        1 => {
+            // Screens: two side-by-side monitors
+            let l = Rect::from_center_size(egui::pos2(c.x - 3.6, c.y - 0.5), Vec2::new(6.2, 8.2));
+            let r = Rect::from_center_size(egui::pos2(c.x + 3.6, c.y + 0.5), Vec2::new(6.2, 8.2));
+            p.rect_stroke(l, CornerRadius::same(1), stroke, StrokeKind::Inside);
+            p.rect_stroke(r, CornerRadius::same(1), stroke, StrokeKind::Inside);
+        }
+        2 => {
+            // Language Sync: bidirectional arrows
+            let y1 = c.y - 2.6;
+            let y2 = c.y + 2.6;
+            p.line_segment([egui::pos2(rect.left() + 2.0, y1), egui::pos2(rect.right() - 2.0, y1)], stroke);
+            p.line_segment([egui::pos2(rect.right() - 4.6, y1 - 2.2), egui::pos2(rect.right() - 2.0, y1)], stroke);
+            p.line_segment([egui::pos2(rect.left() + 2.0, y2), egui::pos2(rect.right() - 2.0, y2)], stroke);
+            p.line_segment([egui::pos2(rect.left() + 4.6, y2 + 2.2), egui::pos2(rect.left() + 2.0, y2)], stroke);
+        }
+        3 => {
+            // Settings: crisp gear-like ring + horizontal slider notches
+            p.circle_stroke(c, 5.2, stroke);
+            p.circle_filled(c, 2.0, color);
+        }
+        _ => {
+            // Logs: three horizontal bars
+            for dy in [-3.8, 0.0, 3.8] {
+                p.line_segment(
+                    [egui::pos2(rect.left() + 2.0, c.y + dy), egui::pos2(rect.right() - 2.0, c.y + dy)],
+                    Stroke::new(1.7, color),
+                );
+            }
+        }
+    }
+}
+
+/// Outlined accent button for secondary actions like Pause/Resume and Restart.
+pub fn secondary_button(ui: &mut Ui, label: &str, accent: Color32, min_size: Vec2) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(min_size, Sense::click());
+    let hover = resp.hovered();
+    let fill = if hover {
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 52)
+    } else {
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 26)
+    };
+    let border = Color32::from_rgba_unmultiplied(
+        accent.r(),
+        accent.g(),
+        accent.b(),
+        if hover { 220 } else { 130 },
+    );
+
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(10), fill);
+    p.rect_stroke(rect, CornerRadius::same(10), Stroke::new(1.2, border), StrokeKind::Inside);
+    p.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(13.0),
+        Palette::TEXT_PRIMARY,
+    );
+    resp
+}
+
 /// Draws a rounded status pill with a subtle tinted background and colored dot.
 pub fn status_pill(ui: &mut Ui, label: &str, color: Color32, pulse_phase: f32) {
     let (bg, fg) = (

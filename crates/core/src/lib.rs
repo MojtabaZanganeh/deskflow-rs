@@ -65,6 +65,7 @@ impl EngineHandle {
             snap.local_languages = language::get_installed_languages();
             snap.local_active_lang = language::get_active_lang_id();
             snap.peers.clear();
+            snap.is_paused = false;
             snap.error_message = None;
             snap.push_log(
                 LogLevel::Info,
@@ -97,6 +98,7 @@ impl EngineHandle {
         }
         if let Ok(mut snap) = self.state.lock() {
             snap.run_state = RunState::Stopped;
+            snap.is_paused = false;
             snap.peers.clear();
         }
     }
