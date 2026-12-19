@@ -1,0 +1,15 @@
+[package]
+name = "deskflow-rs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "deskflow-rs"
+path = "src/main.rs"
+
+[dependencies]
+deskflow-rs-protocol = { path = "../protocol" }
+deskflow-rs-core = { path = "../core" }
+eframe.workspace = true
+egui.workspace = true

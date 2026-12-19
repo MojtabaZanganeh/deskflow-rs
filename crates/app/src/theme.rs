@@ -1,0 +1,308 @@
+use egui::{
+    Align2, Color32, CornerRadius, FontId, Frame, Margin, Rect, Response, RichText, Sense, Stroke,
+    StrokeKind, Ui, Vec2,
+};
+
+/// Deep obsidian + electric aurora design palette.
+pub struct Palette;
+
+impl Palette {
+    pub const BG_BASE: Color32 = Color32::from_rgb(10, 14, 23); // #0A0E17
+    pub const BG_SIDEBAR: Color32 = Color32::from_rgb(13, 18, 30); // #0D121E
+    pub const BG_CARD: Color32 = Color32::from_rgb(18, 25, 40); // #121928
+    pub const BG_CARD_ALT: Color32 = Color32::from_rgb(24, 33, 52); // #182134
+    pub const BG_INPUT: Color32 = Color32::from_rgb(12, 17, 28); // #0C111C
+
+    pub const BORDER: Color32 = Color32::from_rgb(35, 47, 69); // #232F45
+    pub const BORDER_SOFT: Color32 = Color32::from_rgb(27, 37, 56); // #1B2538
+
+    pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(236, 242, 252); // #ECF2FC
+    pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(148, 163, 188); // #94A3BC
+    pub const TEXT_MUTED: Color32 = Color32::from_rgb(96, 112, 138); // #60708A
+
+    pub const CYAN: Color32 = Color32::from_rgb(34, 211, 238); // #22D3EE
+    pub const CYAN_DIM: Color32 = Color32::from_rgba_premultiplied(5, 30, 34, 36);
+    pub const VIOLET: Color32 = Color32::from_rgb(139, 92, 246); // #8B5CF6
+    pub const VIOLET_DIM: Color32 = Color32::from_rgba_premultiplied(20, 13, 35, 36);
+    pub const EMERALD: Color32 = Color32::from_rgb(16, 185, 129); // #10B981
+    pub const EMERALD_DIM: Color32 = Color32::from_rgba_premultiplied(2, 26, 18, 36);
+    pub const AMBER: Color32 = Color32::from_rgb(245, 158, 11); // #F59E0B
+    pub const AMBER_DIM: Color32 = Color32::from_rgba_premultiplied(35, 22, 2, 36);
+    pub const ROSE: Color32 = Color32::from_rgb(244, 63, 94); // #F43F5E
+    pub const ROSE_DIM: Color32 = Color32::from_rgba_premultiplied(34, 9, 13, 36);
+}
+
+/// Applies the custom obsidian dark theme globally to the `egui::Context`.
+pub fn apply_theme(ctx: &egui::Context) {
+    let mut style = (*ctx.style()).clone();
+    let mut visuals = egui::Visuals::dark();
+
+    visuals.panel_fill = Palette::BG_BASE;
+    visuals.window_fill = Palette::BG_CARD;
+    visuals.extreme_bg_color = Palette::BG_INPUT;
+    visuals.faint_bg_color = Palette::BG_CARD_ALT;
+    visuals.override_text_color = Some(Palette::TEXT_PRIMARY);
+    visuals.window_corner_radius = CornerRadius::same(14);
+    visuals.menu_corner_radius = CornerRadius::same(10);
+    visuals.window_stroke = Stroke::new(1.0, Palette::BORDER);
+
+    visuals.selection.bg_fill = Color32::from_rgb(28, 76, 102);
+    visuals.selection.stroke = Stroke::new(1.0, Palette::CYAN);
+
+    visuals.widgets.noninteractive.bg_fill = Palette::BG_CARD;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, Palette::BORDER_SOFT);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, Palette::TEXT_SECONDARY);
+    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(8);
+
+    visuals.widgets.inactive.bg_fill = Palette::BG_CARD_ALT;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, Palette::BORDER);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, Palette::TEXT_PRIMARY);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
+
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(31, 43, 68);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, Palette::CYAN);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.5, Palette::TEXT_PRIMARY);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
+
+    visuals.widgets.active.bg_fill = Color32::from_rgb(26, 62, 86);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.5, Palette::CYAN);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.5, Color32::WHITE);
+    visuals.widgets.active.corner_radius = CornerRadius::same(8);
+
+    style.visuals = visuals;
+    style.spacing.item_spacing = Vec2::new(10.0, 8.0);
+    style.spacing.button_padding = Vec2::new(12.0, 7.0);
+    style.spacing.interact_size = Vec2::new(40.0, 30.0);
+
+    ctx.set_style(style);
+}
+
+/// Elevated glass-style card container.
+pub fn card(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
+    Frame::new()
+        .fill(Palette::BG_CARD)
+        .corner_radius(CornerRadius::same(14))
+        .stroke(Stroke::new(1.0, Palette::BORDER))
+        .inner_margin(Margin::same(16))
+        .show(ui, add_contents);
+}
+
+/// Accent-outlined card container.
+pub fn card_accent(ui: &mut Ui, accent: Color32, add_contents: impl FnOnce(&mut Ui)) {
+    let border = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 110);
+    Frame::new()
+        .fill(Palette::BG_CARD)
+        .corner_radius(CornerRadius::same(14))
+        .stroke(Stroke::new(1.2, border))
+        .inner_margin(Margin::same(16))
+        .show(ui, add_contents);
+}
+
+/// Draws a rounded status pill with a subtle tinted background and colored dot.
+pub fn status_pill(ui: &mut Ui, label: &str, color: Color32, pulse_phase: f32) {
+    let (bg, fg) = (
+        Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 32),
+        color,
+    );
+    Frame::new()
+        .fill(bg)
+        .corner_radius(CornerRadius::same(20))
+        .stroke(Stroke::new(
+            1.0,
+            Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 85),
+        ))
+        .inner_margin(Margin::symmetric(10, 4))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (dot_rect, _) = ui.allocate_exact_size(Vec2::new(10.0, 10.0), Sense::hover());
+                let center = dot_rect.center();
+                if pulse_phase >= 0.0 {
+                    let ring_r = 4.0 + pulse_phase * 4.5;
+                    let ring_alpha = ((1.0 - pulse_phase) * 140.0) as u8;
+                    ui.painter().circle_stroke(
+                        center,
+                        ring_r,
+                        Stroke::new(
+                            1.4,
+                            Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), ring_alpha),
+                        ),
+                    );
+                }
+                ui.painter().circle_filled(center, 3.6, fg);
+                ui.label(RichText::new(label).size(12.0).strong().color(fg));
+            });
+        });
+}
+
+/// Draws a compact KPI metric card.
+pub fn metric_card(ui: &mut Ui, title: &str, value: &str, subtitle: &str, accent: Color32) {
+    Frame::new()
+        .fill(Palette::BG_CARD)
+        .corner_radius(CornerRadius::same(12))
+        .stroke(Stroke::new(1.0, Palette::BORDER))
+        .inner_margin(Margin::same(14))
+        .show(ui, |ui| {
+            ui.set_min_width(150.0);
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    let (bar, _) = ui.allocate_exact_size(Vec2::new(3.0, 14.0), Sense::hover());
+                    ui.painter()
+                        .rect_filled(bar, CornerRadius::same(2), accent);
+                    ui.label(
+                        RichText::new(title)
+                            .size(11.5)
+                            .color(Palette::TEXT_SECONDARY),
+                    );
+                });
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(value)
+                        .size(22.0)
+                        .strong()
+                        .color(Palette::TEXT_PRIMARY),
+                );
+                ui.add_space(2.0);
+                ui.label(RichText::new(subtitle).size(11.0).color(Palette::TEXT_MUTED));
+            });
+        });
+}
+
+/// Draws a physical-looking glowing keyboard keycap (e.g. `Alt`, `Shift`).
+pub fn keycap(ui: &mut Ui, label: &str, accent: Color32) {
+    let width = (label.len() as f32 * 9.5 + 26.0).max(52.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 38.0), Sense::hover());
+    let p = ui.painter();
+
+    // Base shadow bevel
+    let shadow_rect = Rect::from_min_max(rect.min + Vec2::new(0.0, 3.0), rect.max + Vec2::new(0.0, 3.0));
+    p.rect_filled(
+        shadow_rect,
+        CornerRadius::same(8),
+        Color32::from_rgb(7, 10, 17),
+    );
+    // Keycap body
+    p.rect_filled(rect, CornerRadius::same(8), Color32::from_rgb(26, 36, 56));
+    p.rect_stroke(
+        rect,
+        CornerRadius::same(8),
+        Stroke::new(
+            1.4,
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 180),
+        ),
+        StrokeKind::Inside,
+    );
+    // Subtle top sheen
+    let sheen = Rect::from_min_max(
+        rect.min + Vec2::new(4.0, 2.0),
+        egui::pos2(rect.max.x - 4.0, rect.min.y + 8.0),
+    );
+    p.rect_filled(
+        sheen,
+        CornerRadius::same(4),
+        Color32::from_rgba_unmultiplied(255, 255, 255, 16),
+    );
+    p.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(14.0),
+        Palette::TEXT_PRIMARY,
+    );
+}
+
+/// Primary colored action button (e.g., `Start Server`, `Connect`).
+pub fn primary_button(ui: &mut Ui, label: &str, color: Color32, min_size: Vec2) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(min_size, Sense::click());
+    let hover = resp.hovered();
+    let active = resp.is_pointer_button_down_on();
+
+    let fill = if active {
+        Color32::from_rgb(
+            color.r().saturating_sub(24),
+            color.g().saturating_sub(24),
+            color.b().saturating_sub(24),
+        )
+    } else if hover {
+        Color32::from_rgb(
+            color.r().saturating_add(18),
+            color.g().saturating_add(18),
+            color.b().saturating_add(18),
+        )
+    } else {
+        color
+    };
+
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(10), fill);
+    if hover {
+        p.rect_stroke(
+            rect,
+            CornerRadius::same(10),
+            Stroke::new(1.5, Color32::from_rgba_unmultiplied(255, 255, 255, 95)),
+            StrokeKind::Inside,
+        );
+    }
+    p.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(13.5),
+        Color32::from_rgb(10, 14, 23),
+    );
+    resp
+}
+
+/// Sleek iOS/Linear-style animated toggle switch.
+pub fn toggle_switch(ui: &mut Ui, on: &mut bool) -> Response {
+    let desired = Vec2::new(40.0, 22.0);
+    let (rect, mut resp) = ui.allocate_exact_size(desired, Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+
+    let t = ui.ctx().animate_bool(resp.id, *on);
+    let bg = if *on {
+        Palette::CYAN
+    } else {
+        Color32::from_rgb(42, 54, 76)
+    };
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(11), bg);
+    let knob_x = egui::lerp((rect.left() + 11.0)..=(rect.right() - 11.0), t);
+    p.circle_filled(
+        egui::pos2(knob_x, rect.center().y),
+        8.0,
+        if *on {
+            Color32::from_rgb(10, 14, 23)
+        } else {
+            Palette::TEXT_PRIMARY
+        },
+    );
+    resp
+}
+
+/// Draws the custom geometric Deskflow RS brand logo mark.
+pub fn draw_logo(ui: &mut Ui, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(10), Color32::from_rgb(20, 32, 54));
+    p.rect_stroke(
+        rect,
+        CornerRadius::same(10),
+        Stroke::new(1.2, Palette::CYAN),
+        StrokeKind::Inside,
+    );
+
+    let left_box = Rect::from_center_size(
+        rect.center() + Vec2::new(-size * 0.18, -size * 0.05),
+        Vec2::new(size * 0.34, size * 0.28),
+    );
+    let right_box = Rect::from_center_size(
+        rect.center() + Vec2::new(size * 0.18, size * 0.10),
+        Vec2::new(size * 0.34, size * 0.28),
+    );
+    p.rect_filled(left_box, CornerRadius::same(3), Palette::VIOLET);
+    p.rect_filled(right_box, CornerRadius::same(3), Palette::CYAN);
+    p.circle_filled(rect.center(), size * 0.08, Color32::WHITE);
+}

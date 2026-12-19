@@ -1,0 +1,684 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use deskflow_rs_protocol::MouseBtn;
+
+/// Virtual desktop bounds in physical pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScreenBounds {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl Default for ScreenBounds {
+    fn default() -> Self {
+        Self {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        }
+    }
+}
+
+/// Operating mode for the low-level Windows input hook thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookMode {
+    /// Server mode: tracks cursor edges, optionally captures input, and detects Alt+Shift.
+    Server,
+    /// Client mode: never blocks input; only listens passively for local Alt+Shift chords.
+    ClientPassive,
+}
+
+/// Raw events emitted from the low-level Windows hooks to the engine loop.
+#[derive(Debug, Clone)]
+pub enum RawInputEvent {
+    MouseMove {
+        x: i32,
+        y: i32,
+        dx: i32,
+        dy: i32,
+    },
+    MouseButton {
+        button: MouseBtn,
+        pressed: bool,
+    },
+    MouseWheel {
+        dx: i32,
+        dy: i32,
+    },
+    Key {
+        vk: u16,
+        scan: u16,
+        extended: bool,
+        pressed: bool,
+    },
+    /// Fired whenever a clean `Alt + Shift` chord finishes releasing locally.
+    AltShiftTriggered,
+    /// Fired when `Ctrl + Alt + Esc` is pressed on the server (emergency return).
+    EmergencyReturn,
+    /// Fired when `Scroll Lock` is pressed on the server (pause/resume sharing).
+    TogglePause,
+}
+
+/// Handle controlling the background Windows hook thread.
+pub struct HookHandle {
+    thread_id: u32,
+    join: Option<thread::JoinHandle<()>>,
+    pub capturing: Arc<AtomicBool>,
+}
+
+impl HookHandle {
+    pub fn set_capturing(&self, active: bool) {
+        self.capturing.store(active, Ordering::SeqCst);
+    }
+
+    pub fn is_capturing(&self) -> bool {
+        self.capturing.load(Ordering::SeqCst)
+    }
+
+    pub fn stop(&mut self) {
+        stop_hook_thread(self.thread_id);
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+impl Drop for HookHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[cfg(windows)]
+mod platform {
+    use std::ptr;
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+    use std::sync::mpsc::Sender;
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+
+    use deskflow_rs_protocol::MouseBtn;
+    use windows_sys::Win32::Foundation::{LPARAM, LRESULT, POINT, WPARAM};
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+        KEYEVENTF_KEYUP, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
+        MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
+        MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
+        MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, VK_CONTROL, VK_ESCAPE, VK_LCONTROL,
+        VK_LMENU, VK_MENU, VK_RCONTROL, VK_RMENU, VK_SCROLL,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CallNextHookEx, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics,
+        PostThreadMessageW, SetCursorPos, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
+        HHOOK, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, LLMHF_INJECTED, MSG,
+        MSLLHOOKSTRUCT, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
+        SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP,
+        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+        WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+        WM_XBUTTONDOWN, WM_XBUTTONUP, XBUTTON1, XBUTTON2,
+    };
+
+    use super::{HookHandle, HookMode, RawInputEvent, ScreenBounds};
+    use crate::language::AltShiftTracker;
+
+    struct HookGlobals {
+        tx: Option<Sender<RawInputEvent>>,
+        mode: HookMode,
+        tracker: AltShiftTracker,
+        ctrl_down: bool,
+        alt_down: bool,
+        pressed_keys: Vec<(u16, u16, bool)>,
+    }
+
+    static HOOK_STATE: Mutex<HookGlobals> = Mutex::new(HookGlobals {
+        tx: None,
+        mode: HookMode::Server,
+        tracker: AltShiftTracker::new(),
+        ctrl_down: false,
+        alt_down: false,
+        pressed_keys: Vec::new(),
+    });
+
+    static CAPTURING: AtomicBool = AtomicBool::new(false);
+    static PARK_X: AtomicI32 = AtomicI32::new(500);
+    static PARK_Y: AtomicI32 = AtomicI32::new(500);
+    static HOOK_ACTIVE_COUNT: AtomicU32 = AtomicU32::new(0);
+
+    pub fn primary_screen_bounds() -> ScreenBounds {
+        unsafe {
+            let w = GetSystemMetrics(SM_CXSCREEN).max(640);
+            let h = GetSystemMetrics(SM_CYSCREEN).max(480);
+            ScreenBounds {
+                x: 0,
+                y: 0,
+                width: w,
+                height: h,
+            }
+        }
+    }
+
+    pub fn virtual_screen_bounds() -> ScreenBounds {
+        unsafe {
+            let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            let w = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(640);
+            let h = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(480);
+            ScreenBounds {
+                x,
+                y,
+                width: w,
+                height: h,
+            }
+        }
+    }
+
+    pub fn get_cursor_pos() -> (i32, i32) {
+        let mut pt = POINT { x: 0, y: 0 };
+        unsafe {
+            GetCursorPos(&mut pt);
+        }
+        (pt.x, pt.y)
+    }
+
+    pub fn set_cursor_pos(x: i32, y: i32) {
+        PARK_X.store(x, Ordering::SeqCst);
+        PARK_Y.store(y, Ordering::SeqCst);
+        unsafe {
+            SetCursorPos(x, y);
+        }
+    }
+
+    pub fn set_park_point(x: i32, y: i32) {
+        PARK_X.store(x, Ordering::SeqCst);
+        PARK_Y.store(y, Ordering::SeqCst);
+    }
+
+    pub fn start_hooks(
+        mode: HookMode,
+        tx: Sender<RawInputEvent>,
+        capturing: Arc<AtomicBool>,
+    ) -> HookHandle {
+        {
+            let mut g = HOOK_STATE.lock().unwrap();
+            g.tx = Some(tx);
+            g.mode = mode;
+            g.tracker.reset();
+            g.ctrl_down = false;
+            g.alt_down = false;
+        }
+        CAPTURING.store(false, Ordering::SeqCst);
+        HOOK_ACTIVE_COUNT.fetch_add(1, Ordering::SeqCst);
+
+        let (tid_tx, tid_rx) = std::sync::mpsc::channel::<u32>();
+        let capturing_clone = Arc::clone(&capturing);
+
+        let join = thread::Builder::new()
+            .name("deskflow-rs-winhook".to_string())
+            .spawn(move || unsafe {
+                let tid = GetCurrentThreadId();
+                let _ = tid_tx.send(tid);
+
+                let hmod = GetModuleHandleW(ptr::null());
+                let kb_hook: HHOOK = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), hmod, 0);
+                let ms_hook: HHOOK = if mode == HookMode::Server {
+                    SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), hmod, 0)
+                } else {
+                    ptr::null_mut()
+                };
+
+                let mut msg = MSG {
+                    hwnd: ptr::null_mut(),
+                    message: 0,
+                    wParam: 0,
+                    lParam: 0,
+                    time: 0,
+                    pt: POINT { x: 0, y: 0 },
+                };
+
+                while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
+                    CAPTURING.store(capturing_clone.load(Ordering::SeqCst), Ordering::SeqCst);
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+
+                if !kb_hook.is_null() {
+                    UnhookWindowsHookEx(kb_hook);
+                }
+                if !ms_hook.is_null() {
+                    UnhookWindowsHookEx(ms_hook);
+                }
+                CAPTURING.store(false, Ordering::SeqCst);
+                if let Ok(mut g) = HOOK_STATE.lock() {
+                    g.tx = None;
+                }
+                HOOK_ACTIVE_COUNT.fetch_sub(1, Ordering::SeqCst);
+            })
+            .expect("failed to spawn Windows hook thread");
+
+        let thread_id = tid_rx.recv().unwrap_or(0);
+        HookHandle {
+            thread_id,
+            join: Some(join),
+            capturing,
+        }
+    }
+
+    pub fn sync_capture_flag(active: bool) {
+        CAPTURING.store(active, Ordering::SeqCst);
+    }
+
+    pub fn stop_hook_thread(thread_id: u32) {
+        if thread_id != 0 {
+            unsafe {
+                PostThreadMessageW(thread_id, WM_QUIT, 0, 0);
+            }
+        }
+    }
+
+    unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        if code >= 0 && lparam != 0 {
+            let info = &*(lparam as *const KBDLLHOOKSTRUCT);
+            // Never re-capture synthetic events generated by SendInput
+            if (info.flags & LLKHF_INJECTED) != 0 {
+                return CallNextHookEx(ptr::null_mut(), code, wparam, lparam);
+            }
+
+            let msg = wparam as u32;
+            let pressed = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
+            let released = matches!(msg, WM_KEYUP | WM_SYSKEYUP);
+            if !pressed && !released {
+                return CallNextHookEx(ptr::null_mut(), code, wparam, lparam);
+            }
+
+            let vk = info.vkCode as u16;
+            let scan = info.scanCode as u16;
+            let extended = (info.flags & LLKHF_EXTENDED) != 0;
+
+            let mut suppress = false;
+
+            if let Ok(mut g) = HOOK_STATE.lock() {
+                if matches!(vk, VK_CONTROL | VK_LCONTROL | VK_RCONTROL) {
+                    g.ctrl_down = pressed;
+                }
+                if matches!(vk, VK_MENU | VK_LMENU | VK_RMENU) {
+                    g.alt_down = pressed;
+                }
+
+                // Emergency return hotkey: Ctrl + Alt + Esc
+                if g.mode == HookMode::Server && pressed && vk == VK_ESCAPE && g.ctrl_down && g.alt_down
+                {
+                    if let Some(tx) = &g.tx {
+                        let _ = tx.send(RawInputEvent::EmergencyReturn);
+                    }
+                    CAPTURING.store(false, Ordering::SeqCst);
+                    return 1;
+                }
+
+                // Pause/resume hotkey: Scroll Lock
+                if g.mode == HookMode::Server && pressed && vk == VK_SCROLL {
+                    if let Some(tx) = &g.tx {
+                        let _ = tx.send(RawInputEvent::TogglePause);
+                    }
+                }
+
+                // Track Alt + Shift chord on BOTH server and client!
+                if g.tracker.on_key(vk, pressed) {
+                    if let Some(tx) = &g.tx {
+                        let _ = tx.send(RawInputEvent::AltShiftTriggered);
+                    }
+                }
+
+                if g.mode == HookMode::Server && CAPTURING.load(Ordering::SeqCst) {
+                    if let Some(tx) = &g.tx {
+                        let _ = tx.send(RawInputEvent::Key {
+                            vk,
+                            scan,
+                            extended,
+                            pressed,
+                        });
+                    }
+                    suppress = true;
+                }
+            }
+
+            if suppress {
+                return 1;
+            }
+        }
+        CallNextHookEx(ptr::null_mut(), code, wparam, lparam)
+    }
+
+    unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        if code >= 0 && lparam != 0 {
+            let info = &*(lparam as *const MSLLHOOKSTRUCT);
+            if (info.flags & LLMHF_INJECTED) != 0 {
+                return CallNextHookEx(ptr::null_mut(), code, wparam, lparam);
+            }
+
+            let msg = wparam as u32;
+            let capturing = CAPTURING.load(Ordering::SeqCst);
+
+            let event = match msg {
+                WM_MOUSEMOVE => {
+                    let px = PARK_X.load(Ordering::SeqCst);
+                    let py = PARK_Y.load(Ordering::SeqCst);
+                    let dx = info.pt.x - px;
+                    let dy = info.pt.y - py;
+                    if !capturing {
+                        PARK_X.store(info.pt.x, Ordering::SeqCst);
+                        PARK_Y.store(info.pt.y, Ordering::SeqCst);
+                    }
+                    Some(RawInputEvent::MouseMove {
+                        x: info.pt.x,
+                        y: info.pt.y,
+                        dx,
+                        dy,
+                    })
+                }
+                WM_LBUTTONDOWN if capturing => Some(RawInputEvent::MouseButton {
+                    button: MouseBtn::Left,
+                    pressed: true,
+                }),
+                WM_LBUTTONUP if capturing => Some(RawInputEvent::MouseButton {
+                    button: MouseBtn::Left,
+                    pressed: false,
+                }),
+                WM_RBUTTONDOWN if capturing => Some(RawInputEvent::MouseButton {
+                    button: MouseBtn::Right,
+                    pressed: true,
+                }),
+                WM_RBUTTONUP if capturing => Some(RawInputEvent::MouseButton {
+                    button: MouseBtn::Right,
+                    pressed: false,
+                }),
+                WM_MBUTTONDOWN if capturing => Some(RawInputEvent::MouseButton {
+                    button: MouseBtn::Middle,
+                    pressed: true,
+                }),
+                WM_MBUTTONUP if capturing => Some(RawInputEvent::MouseButton {
+                    button: MouseBtn::Middle,
+                    pressed: false,
+                }),
+                WM_XBUTTONDOWN | WM_XBUTTONUP if capturing => {
+                    let xbtn = ((info.mouseData >> 16) & 0xFFFF) as u32;
+                    let button = if xbtn == (XBUTTON1 as u32) {
+                        MouseBtn::X1
+                    } else if xbtn == (XBUTTON2 as u32) {
+                        MouseBtn::X2
+                    } else {
+                        MouseBtn::X1
+                    };
+                    Some(RawInputEvent::MouseButton {
+                        button,
+                        pressed: msg == WM_XBUTTONDOWN,
+                    })
+                }
+                WM_MOUSEWHEEL if capturing => {
+                    let delta = ((info.mouseData >> 16) as i16) as i32;
+                    Some(RawInputEvent::MouseWheel { dx: 0, dy: delta })
+                }
+                WM_MOUSEHWHEEL if capturing => {
+                    let delta = ((info.mouseData >> 16) as i16) as i32;
+                    Some(RawInputEvent::MouseWheel { dx: delta, dy: 0 })
+                }
+                _ => None,
+            };
+
+            if let Some(ev) = event {
+                if let Ok(g) = HOOK_STATE.lock() {
+                    if let Some(tx) = &g.tx {
+                        let _ = tx.send(ev);
+                    }
+                }
+            }
+
+            if capturing {
+                return 1;
+            }
+        }
+        CallNextHookEx(ptr::null_mut(), code, wparam, lparam)
+    }
+
+    /// Injects an absolute mouse move using normalized `(0.0..=1.0)` coordinates.
+    pub fn inject_mouse_abs(norm_x: f32, norm_y: f32) {
+        let nx = (norm_x.clamp(0.0, 1.0) * 65535.0) as i32;
+        let ny = (norm_y.clamp(0.0, 1.0) * 65535.0) as i32;
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: nx,
+                    dy: ny,
+                    mouseData: 0,
+                    dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        unsafe {
+            SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+        }
+    }
+
+    /// Injects a relative mouse delta in pixels.
+    pub fn inject_mouse_rel(dx: i32, dy: i32) {
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx,
+                    dy,
+                    mouseData: 0,
+                    dwFlags: MOUSEEVENTF_MOVE,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        unsafe {
+            SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+        }
+    }
+
+    /// Injects a mouse button press or release.
+    pub fn inject_mouse_button(button: MouseBtn, pressed: bool) {
+        let (flags, data) = match (button, pressed) {
+            (MouseBtn::Left, true) => (MOUSEEVENTF_LEFTDOWN, 0),
+            (MouseBtn::Left, false) => (MOUSEEVENTF_LEFTUP, 0),
+            (MouseBtn::Right, true) => (MOUSEEVENTF_RIGHTDOWN, 0),
+            (MouseBtn::Right, false) => (MOUSEEVENTF_RIGHTUP, 0),
+            (MouseBtn::Middle, true) => (MOUSEEVENTF_MIDDLEDOWN, 0),
+            (MouseBtn::Middle, false) => (MOUSEEVENTF_MIDDLEUP, 0),
+            (MouseBtn::X1, true) => (MOUSEEVENTF_XDOWN, XBUTTON1 as u32),
+            (MouseBtn::X1, false) => (MOUSEEVENTF_XUP, XBUTTON1 as u32),
+            (MouseBtn::X2, true) => (MOUSEEVENTF_XDOWN, XBUTTON2 as u32),
+            (MouseBtn::X2, false) => (MOUSEEVENTF_XUP, XBUTTON2 as u32),
+        };
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: data,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        unsafe {
+            SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+        }
+    }
+
+    /// Injects vertical or horizontal scroll wheel deltas.
+    pub fn inject_mouse_wheel(dx: i32, dy: i32) {
+        let mut inputs = Vec::with_capacity(2);
+        if dy != 0 {
+            inputs.push(INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx: 0,
+                        dy: 0,
+                        mouseData: dy as u32,
+                        dwFlags: MOUSEEVENTF_WHEEL,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            });
+        }
+        if dx != 0 {
+            inputs.push(INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx: 0,
+                        dy: 0,
+                        mouseData: dx as u32,
+                        dwFlags: MOUSEEVENTF_HWHEEL,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            });
+        }
+        if !inputs.is_empty() {
+            unsafe {
+                SendInput(
+                    inputs.len() as u32,
+                    inputs.as_ptr(),
+                    std::mem::size_of::<INPUT>() as i32,
+                );
+            }
+        }
+    }
+
+    /// Injects a keyboard event and tracks held keys so they can be released safely.
+    pub fn inject_key(vk: u16, scan: u16, extended: bool, pressed: bool) {
+        let mut flags = 0u32;
+        if extended {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+        if !pressed {
+            flags |= KEYEVENTF_KEYUP;
+        }
+
+        let input = INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: scan,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+
+        unsafe {
+            SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+        }
+
+        if let Ok(mut g) = HOOK_STATE.lock() {
+            if pressed {
+                if !g.pressed_keys.contains(&(vk, scan, extended)) {
+                    g.pressed_keys.push((vk, scan, extended));
+                }
+            } else {
+                g.pressed_keys.retain(|&(v, _, _)| v != vk);
+            }
+        }
+    }
+
+    /// Releases every synthetic key currently believed to be held down.
+    pub fn release_all_keys() {
+        let keys = if let Ok(mut g) = HOOK_STATE.lock() {
+            std::mem::take(&mut g.pressed_keys)
+        } else {
+            Vec::new()
+        };
+
+        for (vk, scan, extended) in keys {
+            let mut flags = KEYEVENTF_KEYUP;
+            if extended {
+                flags |= KEYEVENTF_EXTENDEDKEY;
+            }
+            let input = INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: vk,
+                        wScan: scan,
+                        dwFlags: flags,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            };
+            unsafe {
+                SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod platform {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::mpsc::Sender;
+    use std::sync::Arc;
+
+    use deskflow_rs_protocol::MouseBtn;
+
+    use super::{HookHandle, HookMode, RawInputEvent, ScreenBounds};
+
+    pub fn primary_screen_bounds() -> ScreenBounds {
+        ScreenBounds::default()
+    }
+    pub fn virtual_screen_bounds() -> ScreenBounds {
+        ScreenBounds::default()
+    }
+    pub fn get_cursor_pos() -> (i32, i32) {
+        (0, 0)
+    }
+    pub fn set_cursor_pos(_x: i32, _y: i32) {}
+    pub fn set_park_point(_x: i32, _y: i32) {}
+    pub fn start_hooks(
+        _mode: HookMode,
+        _tx: Sender<RawInputEvent>,
+        capturing: Arc<AtomicBool>,
+    ) -> HookHandle {
+        HookHandle {
+            thread_id: 0,
+            join: None,
+            capturing,
+        }
+    }
+    pub fn sync_capture_flag(_active: bool) {}
+    pub fn stop_hook_thread(_thread_id: u32) {}
+    pub fn inject_mouse_abs(_norm_x: f32, _norm_y: f32) {}
+    pub fn inject_mouse_rel(_dx: i32, _dy: i32) {}
+    pub fn inject_mouse_button(_button: MouseBtn, _pressed: bool) {}
+    pub fn inject_mouse_wheel(_dx: i32, _dy: i32) {}
+    pub fn inject_key(_vk: u16, _scan: u16, _extended: bool, _pressed: bool) {}
+    pub fn release_all_keys() {}
+}
+
+pub use platform::{
+    get_cursor_pos, inject_key, inject_mouse_abs, inject_mouse_button, inject_mouse_rel,
+    inject_mouse_wheel, primary_screen_bounds, release_all_keys, set_cursor_pos, set_park_point,
+    start_hooks, stop_hook_thread, sync_capture_flag, virtual_screen_bounds,
+};

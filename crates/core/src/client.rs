@@ -1,0 +1,520 @@
+use std::io;
+use std::net::TcpStream;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use deskflow_rs_protocol::codec::{read_magic, write_magic};
+use deskflow_rs_protocol::{
+    read_message, write_message, AppConfig, LanguageSyncMode, Message, PROTOCOL_VERSION,
+};
+
+use crate::clipboard;
+use crate::events::{EngineCommand, EngineSnapshot, LogLevel, PeerInfo, RunState};
+use crate::language::{
+    apply_language_id, get_active_hkl, get_active_lang_id, get_installed_languages,
+    layout_short_code, next_language_id, LanguageGuard,
+};
+use crate::win_input::{
+    inject_key, inject_mouse_abs, inject_mouse_button, inject_mouse_rel, inject_mouse_wheel,
+    release_all_keys, start_hooks, virtual_screen_bounds, HookMode, RawInputEvent,
+};
+
+pub fn run_client(
+    config: AppConfig,
+    state: Arc<Mutex<EngineSnapshot>>,
+    stop_flag: Arc<AtomicBool>,
+    cmd_rx: Receiver<EngineCommand>,
+) {
+    let (raw_tx, raw_rx) = mpsc::channel::<RawInputEvent>();
+    let capturing = Arc::new(AtomicBool::new(false));
+    // Passive hook on client NEVER blocks local keys — it watches Alt+Shift chords
+    // so pressing Alt+Shift physically on the client updates the server too!
+    let mut hooks = start_hooks(HookMode::ClientPassive, raw_tx, capturing);
+
+    let mut attempt = 0u32;
+
+    while !stop_flag.load(Ordering::SeqCst) {
+        let target = format!("{}:{}", config.server_addr.trim(), config.port);
+        {
+            let mut s = state.lock().unwrap();
+            s.run_state = if attempt == 0 {
+                RunState::Connecting
+            } else {
+                RunState::Reconnecting
+            };
+            s.push_log(LogLevel::Info, format!("Connecting to server {}...", target));
+        }
+
+        let stream = match TcpStream::connect(&target) {
+            Ok(st) => {
+                let _ = st.set_nodelay(true);
+                let _ = st.set_read_timeout(Some(Duration::from_secs(5)));
+                st
+            }
+            Err(err) => {
+                attempt += 1;
+                if let Ok(mut s) = state.lock() {
+                    s.push_log(
+                        LogLevel::Warn,
+                        format!("Connection to {} failed: {}", target, err),
+                    );
+                }
+                if !config.auto_reconnect {
+                    if let Ok(mut s) = state.lock() {
+                        s.run_state = RunState::Error;
+                        s.error_message = Some(format!("Failed to connect to {}: {}", target, err));
+                    }
+                    break;
+                }
+                sleep_interruptible(config.reconnect_interval_ms, &stop_flag);
+                continue;
+            }
+        };
+
+        attempt = 0;
+        let _ = run_client_session(stream, &target, &config, &state, &stop_flag, &cmd_rx, &raw_rx);
+
+        release_all_keys();
+        if let Ok(mut s) = state.lock() {
+            s.peers.clear();
+        }
+
+        if stop_flag.load(Ordering::SeqCst) || !config.auto_reconnect {
+            break;
+        }
+        sleep_interruptible(config.reconnect_interval_ms, &stop_flag);
+    }
+
+    hooks.stop();
+    if let Ok(mut s) = state.lock() {
+        s.run_state = RunState::Stopped;
+        s.push_log(LogLevel::Info, "Client stopped.");
+    }
+}
+
+fn run_client_session(
+    mut stream: TcpStream,
+    addr: &str,
+    config: &AppConfig,
+    state: &Arc<Mutex<EngineSnapshot>>,
+    stop_flag: &Arc<AtomicBool>,
+    cmd_rx: &Receiver<EngineCommand>,
+    raw_rx: &Receiver<RawInputEvent>,
+) -> bool {
+    let bounds = virtual_screen_bounds();
+    let local_langs: Vec<u16> = get_installed_languages()
+        .into_iter()
+        .map(|l| l.lang_id)
+        .collect();
+    let local_active = get_active_lang_id();
+
+    if write_magic(&mut stream).is_err() {
+        return false;
+    }
+    if write_message(
+        &mut stream,
+        &Message::Hello {
+            version: PROTOCOL_VERSION,
+            name: config.screen_name.clone(),
+            width: bounds.width,
+            height: bounds.height,
+            installed_langs: local_langs,
+            active_lang: local_active,
+        },
+    )
+    .is_err()
+    {
+        return false;
+    }
+
+    if read_magic(&mut stream).is_err() {
+        return false;
+    }
+
+    let ack = match read_message(&mut stream) {
+        Ok(m) => m,
+        Err(_) => return false,
+    };
+
+    let (server_name, srv_w, srv_h, srv_langs, srv_active) = match ack {
+        Message::HelloAck {
+            accepted: true,
+            server_name,
+            width,
+            height,
+            installed_langs,
+            active_lang,
+            ..
+        } => (server_name, width, height, installed_langs, active_lang),
+        Message::HelloAck { reason, .. } => {
+            if let Ok(mut s) = state.lock() {
+                s.run_state = RunState::Error;
+                s.error_message = Some(format!("Server rejected connection: {}", reason));
+                s.push_log(LogLevel::Error, format!("Rejected by server: {}", reason));
+            }
+            return false;
+        }
+        _ => return false,
+    };
+
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+    let writer = match stream.try_clone() {
+        Ok(w) => Arc::new(Mutex::new(w)),
+        Err(_) => return false,
+    };
+
+    let send_msg = |msg: &Message| -> bool {
+        let ok = if let Ok(mut w) = writer.lock() {
+            write_message(&mut *w, msg).is_ok()
+        } else {
+            false
+        };
+        if ok {
+            if let Ok(mut s) = state.lock() {
+                s.packets_sent += 1;
+            }
+        }
+        ok
+    };
+
+    {
+        let mut s = state.lock().unwrap();
+        s.run_state = RunState::Connected;
+        s.active_screen = server_name.clone();
+        s.error_message = None;
+        s.peers = vec![PeerInfo {
+            name: server_name.clone(),
+            addr: addr.to_string(),
+            width: srv_w,
+            height: srv_h,
+            active_lang: srv_active,
+            installed_langs: srv_langs,
+            rtt_ms: None,
+            is_focused: true,
+        }];
+        s.push_log(
+            LogLevel::Success,
+            format!(
+                "Connected to server '{}' ({}x{}, server lang={})",
+                server_name,
+                srv_w,
+                srv_h,
+                layout_short_code(srv_active)
+            ),
+        );
+    }
+
+    // Separate reader thread so sending Alt+Shift from client is instant (sub-ms)
+    let (net_tx, net_rx) = mpsc::channel::<Message>();
+    let net_alive = Arc::new(AtomicBool::new(true));
+    let net_alive_c = Arc::clone(&net_alive);
+    let stop_c = Arc::clone(stop_flag);
+    let reader_handle = thread::Builder::new()
+        .name("deskflow-rs-client-rx".to_string())
+        .spawn(move || {
+            while !stop_c.load(Ordering::SeqCst) {
+                match read_message(&mut stream) {
+                    Ok(msg) => {
+                        if net_tx.send(msg).is_err() {
+                            break;
+                        }
+                    }
+                    Err(deskflow_rs_protocol::CodecError::Io(ref e))
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => break,
+                }
+            }
+            net_alive_c.store(false, Ordering::SeqCst);
+        })
+        .ok();
+
+    let mut lang_guard = LanguageGuard::new(get_active_lang_id());
+    let mut pending_alt_shift_at: Option<Instant> = None;
+    let mut last_lang_poll = Instant::now();
+    let mut last_clip_poll = Instant::now();
+    let mut last_clip_seq = clipboard::sequence_number();
+    let mut clip_msg_seq: u64 = 1;
+
+    while !stop_flag.load(Ordering::SeqCst) && net_alive.load(Ordering::SeqCst) {
+        // 1. Handle GUI commands
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            match cmd {
+                EngineCommand::Stop => {
+                    stop_flag.store(true, Ordering::SeqCst);
+                }
+                EngineCommand::SetLanguage(lang_id) => {
+                    let ok = apply_language_id(lang_id, config.fallback_hotkey_pulse);
+                    let hkl = get_active_hkl();
+                    let seq = lang_guard.next_local_seq(lang_id);
+                    send_msg(&Message::LanguageSync {
+                        lang_id,
+                        hkl,
+                        seq,
+                        source: config.screen_name.clone(),
+                    });
+                    if let Ok(mut s) = state.lock() {
+                        s.local_active_lang = get_active_lang_id();
+                        s.record_language_event(config.screen_name.clone(), lang_id, ok);
+                    }
+                }
+                EngineCommand::CycleLanguage => {
+                    let installed = get_installed_languages();
+                    if let Some(next_lang) = next_language_id(&installed, get_active_lang_id()) {
+                        let ok = apply_language_id(next_lang, config.fallback_hotkey_pulse);
+                        let hkl = get_active_hkl();
+                        let seq = lang_guard.next_local_seq(next_lang);
+                        send_msg(&Message::LanguageSync {
+                            lang_id: next_lang,
+                            hkl,
+                            seq,
+                            source: config.screen_name.clone(),
+                        });
+                        if let Ok(mut s) = state.lock() {
+                            s.local_active_lang = get_active_lang_id();
+                            s.record_language_event(config.screen_name.clone(), next_lang, ok);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // 2. Handle incoming messages from server
+        while let Ok(msg) = net_rx.try_recv() {
+            if let Ok(mut s) = state.lock() {
+                s.packets_recv += 1;
+            }
+            match msg {
+                Message::KeepAlive { ts_ms } => {
+                    send_msg(&Message::KeepAliveAck { ts_ms });
+                }
+                Message::ScreenEnter {
+                    norm_x,
+                    norm_y,
+                    active_lang,
+                } => {
+                    inject_mouse_abs(norm_x, norm_y);
+                    if let Ok(mut s) = state.lock() {
+                        s.active_screen = config.screen_name.clone();
+                        if let Some(p) = s.peers.first_mut() {
+                            p.is_focused = false;
+                        }
+                    }
+                    if matches!(
+                        config.language_sync_mode,
+                        LanguageSyncMode::Bidirectional | LanguageSyncMode::ServerToClient
+                    ) && active_lang != 0
+                        && (get_active_lang_id() & 0x03FF) != (active_lang & 0x03FF)
+                    {
+                        lang_guard.mark_remote_applied(0, active_lang);
+                        let _ = apply_language_id(active_lang, config.fallback_hotkey_pulse);
+                    }
+                }
+                Message::ScreenLeave => {
+                    release_all_keys();
+                    if let Ok(mut s) = state.lock() {
+                        s.active_screen = server_name.clone();
+                        if let Some(p) = s.peers.first_mut() {
+                            p.is_focused = true;
+                        }
+                    }
+                }
+                Message::MouseMoveAbs { norm_x, norm_y } => {
+                    inject_mouse_abs(norm_x, norm_y);
+                }
+                Message::MouseMoveRel { dx, dy } => {
+                    inject_mouse_rel(dx, dy);
+                }
+                Message::MouseButton { button, pressed } => {
+                    inject_mouse_button(button, pressed);
+                }
+                Message::MouseWheel { dx, dy } => {
+                    inject_mouse_wheel(dx, dy);
+                }
+                Message::KeyEvent {
+                    vk,
+                    scan,
+                    extended,
+                    pressed,
+                } => {
+                    inject_key(vk, scan, extended, pressed);
+                }
+                Message::ReleaseAllKeys => {
+                    release_all_keys();
+                }
+                Message::LanguageSync {
+                    lang_id,
+                    seq,
+                    source,
+                    ..
+                } => {
+                    let allow = matches!(
+                        config.language_sync_mode,
+                        LanguageSyncMode::Bidirectional | LanguageSyncMode::ServerToClient
+                    );
+                    if allow && !lang_guard.is_stale_remote(seq) {
+                        lang_guard.mark_remote_applied(seq, lang_id);
+                        let ok = apply_language_id(lang_id, config.fallback_hotkey_pulse);
+                        if let Ok(mut s) = state.lock() {
+                            s.local_active_lang = get_active_lang_id();
+                            if let Some(p) = s.peers.first_mut() {
+                                p.active_lang = lang_id;
+                            }
+                            s.record_language_event(source.clone(), lang_id, ok);
+                            s.push_log(
+                                if ok { LogLevel::Info } else { LogLevel::Warn },
+                                format!(
+                                    "Language synced from '{}' -> {} (0x{:04X})",
+                                    source,
+                                    layout_short_code(lang_id),
+                                    lang_id
+                                ),
+                            );
+                        }
+                    }
+                }
+                Message::ForceCycleLanguage { seq, source } => {
+                    if matches!(
+                        config.language_sync_mode,
+                        LanguageSyncMode::Bidirectional | LanguageSyncMode::ServerToClient
+                    ) && !lang_guard.is_stale_remote(seq)
+                    {
+                        let installed = get_installed_languages();
+                        if let Some(next_lang) =
+                            next_language_id(&installed, get_active_lang_id())
+                        {
+                            lang_guard.mark_remote_applied(seq, next_lang);
+                            let ok = apply_language_id(next_lang, config.fallback_hotkey_pulse);
+                            if let Ok(mut s) = state.lock() {
+                                s.local_active_lang = get_active_lang_id();
+                                s.record_language_event(source, next_lang, ok);
+                            }
+                        }
+                    }
+                }
+                Message::ClipboardText { text, .. } if config.clipboard_sync => {
+                    if clipboard::write_text(&text) {
+                        last_clip_seq = clipboard::sequence_number();
+                        if let Ok(mut s) = state.lock() {
+                            s.clipboard_syncs += 1;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // 3. Detect local physical Alt+Shift presses on the CLIENT keyboard!
+        while let Ok(ev) = raw_rx.try_recv() {
+            if let RawInputEvent::AltShiftTriggered = ev {
+                if config.detect_alt_shift_chord
+                    && matches!(
+                        config.language_sync_mode,
+                        LanguageSyncMode::Bidirectional | LanguageSyncMode::ClientToServer
+                    )
+                {
+                    pending_alt_shift_at = Some(Instant::now() + Duration::from_millis(65));
+                }
+            }
+        }
+
+        if let Some(due) = pending_alt_shift_at {
+            if Instant::now() >= due {
+                pending_alt_shift_at = None;
+                let new_lang = get_active_lang_id();
+                let new_hkl = get_active_hkl();
+                let seq = lang_guard.next_local_seq(new_lang);
+                send_msg(&Message::LanguageSync {
+                    lang_id: new_lang,
+                    hkl: new_hkl,
+                    seq,
+                    source: config.screen_name.clone(),
+                });
+                if let Ok(mut s) = state.lock() {
+                    s.local_active_lang = new_lang;
+                    s.record_language_event(config.screen_name.clone(), new_lang, true);
+                    s.push_log(
+                        LogLevel::Info,
+                        format!(
+                            "Client Alt+Shift detected -> synced {} (0x{:04X}) to server",
+                            layout_short_code(new_lang),
+                            new_lang
+                        ),
+                    );
+                }
+            }
+        }
+
+        // 4. Poll foreground layout (handles Win+Space / taskbar switches on client)
+        if config.sync_os_layout_changes && last_lang_poll.elapsed() >= Duration::from_millis(120) {
+            last_lang_poll = Instant::now();
+            let current = get_active_lang_id();
+            if let Ok(mut s) = state.lock() {
+                s.local_active_lang = current;
+            }
+            if matches!(
+                config.language_sync_mode,
+                LanguageSyncMode::Bidirectional | LanguageSyncMode::ClientToServer
+            ) && !lang_guard.is_suppressed()
+                && current != lang_guard.last_known_lang
+                && pending_alt_shift_at.is_none()
+            {
+                let hkl = get_active_hkl();
+                let seq = lang_guard.next_local_seq(current);
+                send_msg(&Message::LanguageSync {
+                    lang_id: current,
+                    hkl,
+                    seq,
+                    source: config.screen_name.clone(),
+                });
+                if let Ok(mut s) = state.lock() {
+                    s.record_language_event(config.screen_name.clone(), current, true);
+                }
+            }
+        }
+
+        // 5. Poll client clipboard changes
+        if config.clipboard_sync && last_clip_poll.elapsed() >= Duration::from_millis(300) {
+            last_clip_poll = Instant::now();
+            let seq = clipboard::sequence_number();
+            if seq != last_clip_seq {
+                last_clip_seq = seq;
+                if let Some(text) = clipboard::read_text() {
+                    if !text.is_empty() {
+                        send_msg(&Message::ClipboardText {
+                            text,
+                            seq: clip_msg_seq,
+                        });
+                        clip_msg_seq += 1;
+                        if let Ok(mut s) = state.lock() {
+                            s.clipboard_syncs += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        thread::sleep(Duration::from_millis(4));
+    }
+
+    if let Some(h) = reader_handle {
+        let _ = h.join();
+    }
+    true
+}
+
+fn sleep_interruptible(ms: u64, stop_flag: &Arc<AtomicBool>) {
+    let deadline = Instant::now() + Duration::from_millis(ms);
+    while Instant::now() < deadline && !stop_flag.load(Ordering::SeqCst) {
+        thread::sleep(Duration::from_millis(100));
+    }
+}

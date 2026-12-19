@@ -1,0 +1,330 @@
+use std::io::{self, Read, Write};
+
+use thiserror::Error;
+
+use crate::messages::{Message, MouseBtn, PROTOCOL_MAGIC};
+
+/// Maximum permitted frame payload length (4 MiB) to guard against malformed inputs.
+pub const MAX_FRAME_LEN: usize = 4 * 1024 * 1024;
+
+// Message type tags for length-prefixed framing: [u32 BE len][u8 tag][payload...]
+const TAG_HELLO: u8 = 1;
+const TAG_HELLO_ACK: u8 = 2;
+const TAG_KEEP_ALIVE: u8 = 3;
+const TAG_KEEP_ALIVE_ACK: u8 = 4;
+const TAG_SCREEN_ENTER: u8 = 5;
+const TAG_SCREEN_LEAVE: u8 = 6;
+const TAG_MOUSE_MOVE_REL: u8 = 7;
+const TAG_MOUSE_MOVE_ABS: u8 = 8;
+const TAG_MOUSE_BUTTON: u8 = 9;
+const TAG_MOUSE_WHEEL: u8 = 10;
+const TAG_KEY_EVENT: u8 = 11;
+const TAG_RELEASE_ALL_KEYS: u8 = 12;
+const TAG_LANGUAGE_SYNC: u8 = 13;
+const TAG_FORCE_CYCLE_LANG: u8 = 14;
+const TAG_INSTALLED_LANGS: u8 = 15;
+const TAG_CLIPBOARD_TEXT: u8 = 16;
+const TAG_ERROR: u8 = 17;
+
+#[derive(Debug, Error)]
+pub enum CodecError {
+    #[error("I/O error: {0}")]
+    Io(#[from] io::Error),
+    #[error("invalid frame length: {0}")]
+    FrameTooLarge(usize),
+    #[error("invalid magic header")]
+    InvalidMagic,
+    #[error("unknown message tag: {0}")]
+    UnknownTag(u8),
+    #[error("malformed payload for tag {0}")]
+    MalformedPayload(u8),
+    #[error("JSON serialization error: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+/// Writes the 4-byte protocol magic header onto a new stream.
+pub fn write_magic<W: Write>(writer: &mut W) -> Result<(), CodecError> {
+    writer.write_all(PROTOCOL_MAGIC)?;
+    writer.flush()?;
+    Ok(())
+}
+
+/// Reads and validates the 4-byte protocol magic header from a new stream.
+pub fn read_magic<R: Read>(reader: &mut R) -> Result<(), CodecError> {
+    let mut magic = [0u8; 4];
+    reader.read_exact(&mut magic)?;
+    if &magic != PROTOCOL_MAGIC {
+        return Err(CodecError::InvalidMagic);
+    }
+    Ok(())
+}
+
+/// Encodes and writes a single framed `Message`.
+pub fn write_message<W: Write>(writer: &mut W, msg: &Message) -> Result<(), CodecError> {
+    let mut buf = Vec::with_capacity(64);
+    buf.extend_from_slice(&[0u8; 4]); // placeholder for length
+
+    match msg {
+        Message::KeepAlive { ts_ms } => {
+            buf.push(TAG_KEEP_ALIVE);
+            buf.extend_from_slice(&ts_ms.to_be_bytes());
+        }
+        Message::KeepAliveAck { ts_ms } => {
+            buf.push(TAG_KEEP_ALIVE_ACK);
+            buf.extend_from_slice(&ts_ms.to_be_bytes());
+        }
+        Message::ScreenEnter {
+            norm_x,
+            norm_y,
+            active_lang,
+        } => {
+            buf.push(TAG_SCREEN_ENTER);
+            buf.extend_from_slice(&norm_x.to_be_bytes());
+            buf.extend_from_slice(&norm_y.to_be_bytes());
+            buf.extend_from_slice(&active_lang.to_be_bytes());
+        }
+        Message::ScreenLeave => {
+            buf.push(TAG_SCREEN_LEAVE);
+        }
+        Message::MouseMoveRel { dx, dy } => {
+            buf.push(TAG_MOUSE_MOVE_REL);
+            buf.extend_from_slice(&dx.to_be_bytes());
+            buf.extend_from_slice(&dy.to_be_bytes());
+        }
+        Message::MouseMoveAbs { norm_x, norm_y } => {
+            buf.push(TAG_MOUSE_MOVE_ABS);
+            buf.extend_from_slice(&norm_x.to_be_bytes());
+            buf.extend_from_slice(&norm_y.to_be_bytes());
+        }
+        Message::MouseButton { button, pressed } => {
+            buf.push(TAG_MOUSE_BUTTON);
+            buf.push(*button as u8);
+            buf.push(u8::from(*pressed));
+        }
+        Message::MouseWheel { dx, dy } => {
+            buf.push(TAG_MOUSE_WHEEL);
+            buf.extend_from_slice(&dx.to_be_bytes());
+            buf.extend_from_slice(&dy.to_be_bytes());
+        }
+        Message::KeyEvent {
+            vk,
+            scan,
+            extended,
+            pressed,
+        } => {
+            buf.push(TAG_KEY_EVENT);
+            buf.extend_from_slice(&vk.to_be_bytes());
+            buf.extend_from_slice(&scan.to_be_bytes());
+            let flags = (u8::from(*extended) << 1) | u8::from(*pressed);
+            buf.push(flags);
+        }
+        Message::ReleaseAllKeys => {
+            buf.push(TAG_RELEASE_ALL_KEYS);
+        }
+        Message::Hello { .. } => {
+            buf.push(TAG_HELLO);
+            serde_json::to_writer(&mut buf, msg)?;
+        }
+        Message::HelloAck { .. } => {
+            buf.push(TAG_HELLO_ACK);
+            serde_json::to_writer(&mut buf, msg)?;
+        }
+        Message::LanguageSync { .. } => {
+            buf.push(TAG_LANGUAGE_SYNC);
+            serde_json::to_writer(&mut buf, msg)?;
+        }
+        Message::ForceCycleLanguage { .. } => {
+            buf.push(TAG_FORCE_CYCLE_LANG);
+            serde_json::to_writer(&mut buf, msg)?;
+        }
+        Message::InstalledLanguages { .. } => {
+            buf.push(TAG_INSTALLED_LANGS);
+            serde_json::to_writer(&mut buf, msg)?;
+        }
+        Message::ClipboardText { .. } => {
+            buf.push(TAG_CLIPBOARD_TEXT);
+            serde_json::to_writer(&mut buf, msg)?;
+        }
+        Message::Error { .. } => {
+            buf.push(TAG_ERROR);
+            serde_json::to_writer(&mut buf, msg)?;
+        }
+    }
+
+    let body_len = buf.len() - 4;
+    if body_len > MAX_FRAME_LEN {
+        return Err(CodecError::FrameTooLarge(body_len));
+    }
+    buf[0..4].copy_from_slice(&(body_len as u32).to_be_bytes());
+    writer.write_all(&buf)?;
+    writer.flush()?;
+    Ok(())
+}
+
+/// Reads and decodes a single framed `Message`.
+pub fn read_message<R: Read>(reader: &mut R) -> Result<Message, CodecError> {
+    let mut len_bytes = [0u8; 4];
+    reader.read_exact(&mut len_bytes)?;
+    let frame_len = u32::from_be_bytes(len_bytes) as usize;
+    if frame_len == 0 || frame_len > MAX_FRAME_LEN {
+        return Err(CodecError::FrameTooLarge(frame_len));
+    }
+
+    let mut body = vec![0u8; frame_len];
+    reader.read_exact(&mut body)?;
+
+    let tag = body[0];
+    let payload = &body[1..];
+
+    match tag {
+        TAG_KEEP_ALIVE => {
+            let ts_ms = read_u64(payload, 0, tag)?;
+            Ok(Message::KeepAlive { ts_ms })
+        }
+        TAG_KEEP_ALIVE_ACK => {
+            let ts_ms = read_u64(payload, 0, tag)?;
+            Ok(Message::KeepAliveAck { ts_ms })
+        }
+        TAG_SCREEN_ENTER => {
+            let norm_x = read_f32(payload, 0, tag)?;
+            let norm_y = read_f32(payload, 4, tag)?;
+            let active_lang = read_u16(payload, 8, tag)?;
+            Ok(Message::ScreenEnter {
+                norm_x,
+                norm_y,
+                active_lang,
+            })
+        }
+        TAG_SCREEN_LEAVE => Ok(Message::ScreenLeave),
+        TAG_MOUSE_MOVE_REL => {
+            let dx = read_i32(payload, 0, tag)?;
+            let dy = read_i32(payload, 4, tag)?;
+            Ok(Message::MouseMoveRel { dx, dy })
+        }
+        TAG_MOUSE_MOVE_ABS => {
+            let norm_x = read_f32(payload, 0, tag)?;
+            let norm_y = read_f32(payload, 4, tag)?;
+            Ok(Message::MouseMoveAbs { norm_x, norm_y })
+        }
+        TAG_MOUSE_BUTTON => {
+            if payload.len() < 2 {
+                return Err(CodecError::MalformedPayload(tag));
+            }
+            let button = MouseBtn::from_u8(payload[0]).ok_or(CodecError::MalformedPayload(tag))?;
+            let pressed = payload[1] != 0;
+            Ok(Message::MouseButton { button, pressed })
+        }
+        TAG_MOUSE_WHEEL => {
+            let dx = read_i32(payload, 0, tag)?;
+            let dy = read_i32(payload, 4, tag)?;
+            Ok(Message::MouseWheel { dx, dy })
+        }
+        TAG_KEY_EVENT => {
+            if payload.len() < 5 {
+                return Err(CodecError::MalformedPayload(tag));
+            }
+            let vk = read_u16(payload, 0, tag)?;
+            let scan = read_u16(payload, 2, tag)?;
+            let flags = payload[4];
+            Ok(Message::KeyEvent {
+                vk,
+                scan,
+                extended: (flags & 0b10) != 0,
+                pressed: (flags & 0b01) != 0,
+            })
+        }
+        TAG_RELEASE_ALL_KEYS => Ok(Message::ReleaseAllKeys),
+        TAG_HELLO
+        | TAG_HELLO_ACK
+        | TAG_LANGUAGE_SYNC
+        | TAG_FORCE_CYCLE_LANG
+        | TAG_INSTALLED_LANGS
+        | TAG_CLIPBOARD_TEXT
+        | TAG_ERROR => {
+            let msg: Message = serde_json::from_slice(payload)?;
+            Ok(msg)
+        }
+        other => Err(CodecError::UnknownTag(other)),
+    }
+}
+
+fn read_u16(buf: &[u8], offset: usize, tag: u8) -> Result<u16, CodecError> {
+    let slice = buf
+        .get(offset..offset + 2)
+        .ok_or(CodecError::MalformedPayload(tag))?;
+    Ok(u16::from_be_bytes([slice[0], slice[1]]))
+}
+
+fn read_i32(buf: &[u8], offset: usize, tag: u8) -> Result<i32, CodecError> {
+    let slice = buf
+        .get(offset..offset + 4)
+        .ok_or(CodecError::MalformedPayload(tag))?;
+    Ok(i32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn read_u64(buf: &[u8], offset: usize, tag: u8) -> Result<u64, CodecError> {
+    let slice = buf
+        .get(offset..offset + 8)
+        .ok_or(CodecError::MalformedPayload(tag))?;
+    Ok(u64::from_be_bytes([
+        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+    ]))
+}
+
+fn read_f32(buf: &[u8], offset: usize, tag: u8) -> Result<f32, CodecError> {
+    let slice = buf
+        .get(offset..offset + 4)
+        .ok_or(CodecError::MalformedPayload(tag))?;
+    Ok(f32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn roundtrip_binary_and_json_messages() {
+        let samples = vec![
+            Message::Hello {
+                version: 0x0100,
+                name: "DESKTOP-MAIN".into(),
+                width: 1920,
+                height: 1080,
+                installed_langs: vec![0x0409, 0x0429],
+                active_lang: 0x0409,
+            },
+            Message::MouseMoveRel { dx: -42, dy: 128 },
+            Message::MouseButton {
+                button: MouseBtn::Left,
+                pressed: true,
+            },
+            Message::KeyEvent {
+                vk: 0x41,
+                scan: 0x1E,
+                extended: false,
+                pressed: true,
+            },
+            Message::LanguageSync {
+                lang_id: 0x0429,
+                hkl: 0x04290429,
+                seq: 7,
+                source: "CLIENT-LAPTOP".into(),
+            },
+            Message::ClipboardText {
+                text: "سلام Deskflow RS!".into(),
+                seq: 3,
+            },
+            Message::ReleaseAllKeys,
+            Message::ScreenLeave,
+        ];
+
+        for msg in samples {
+            let mut wire = Vec::new();
+            write_message(&mut wire, &msg).expect("write failed");
+            let mut cursor = Cursor::new(wire);
+            let decoded = read_message(&mut cursor).expect("read failed");
+            assert_eq!(msg, decoded);
+        }
+    }
+}

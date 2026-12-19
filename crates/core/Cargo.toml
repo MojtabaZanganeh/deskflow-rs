@@ -1,0 +1,13 @@
+[package]
+name = "deskflow-rs-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+deskflow-rs-protocol = { path = "../protocol" }
+chrono.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
