@@ -13,23 +13,23 @@ impl Palette {
     pub const BG_CARD_ALT: Color32 = Color32::from_rgb(24, 33, 52); // #182134
     pub const BG_INPUT: Color32 = Color32::from_rgb(12, 17, 28); // #0C111C
 
-    pub const BORDER: Color32 = Color32::from_rgb(35, 47, 69); // #232F45
-    pub const BORDER_SOFT: Color32 = Color32::from_rgb(27, 37, 56); // #1B2538
+    pub const BORDER: Color32 = Color32::from_rgb(50, 65, 92); // #32415C
+    pub const BORDER_SOFT: Color32 = Color32::from_rgb(36, 48, 70); // #243046
 
-    pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(236, 242, 252); // #ECF2FC
-    pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(148, 163, 188); // #94A3BC
-    pub const TEXT_MUTED: Color32 = Color32::from_rgb(96, 112, 138); // #60708A
+    pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(250, 252, 255); // #FAFCFF
+    pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(203, 213, 225); // #CBD5E1
+    pub const TEXT_MUTED: Color32 = Color32::from_rgb(156, 170, 192); // #9CAAC0
 
-    pub const CYAN: Color32 = Color32::from_rgb(34, 211, 238); // #22D3EE
-    pub const CYAN_DIM: Color32 = Color32::from_rgba_premultiplied(5, 30, 34, 36);
-    pub const VIOLET: Color32 = Color32::from_rgb(139, 92, 246); // #8B5CF6
-    pub const VIOLET_DIM: Color32 = Color32::from_rgba_premultiplied(20, 13, 35, 36);
-    pub const EMERALD: Color32 = Color32::from_rgb(16, 185, 129); // #10B981
-    pub const EMERALD_DIM: Color32 = Color32::from_rgba_premultiplied(2, 26, 18, 36);
-    pub const AMBER: Color32 = Color32::from_rgb(245, 158, 11); // #F59E0B
-    pub const AMBER_DIM: Color32 = Color32::from_rgba_premultiplied(35, 22, 2, 36);
-    pub const ROSE: Color32 = Color32::from_rgb(244, 63, 94); // #F43F5E
-    pub const ROSE_DIM: Color32 = Color32::from_rgba_premultiplied(34, 9, 13, 36);
+    pub const CYAN: Color32 = Color32::from_rgb(56, 224, 248); // #38E0F8
+    pub const CYAN_DIM: Color32 = Color32::from_rgba_premultiplied(8, 36, 40, 44);
+    pub const VIOLET: Color32 = Color32::from_rgb(167, 139, 250); // #A78BFA
+    pub const VIOLET_DIM: Color32 = Color32::from_rgba_premultiplied(28, 22, 46, 44);
+    pub const EMERALD: Color32 = Color32::from_rgb(52, 211, 153); // #34D399
+    pub const EMERALD_DIM: Color32 = Color32::from_rgba_premultiplied(8, 34, 24, 44);
+    pub const AMBER: Color32 = Color32::from_rgb(251, 191, 36); // #FBBF24
+    pub const AMBER_DIM: Color32 = Color32::from_rgba_premultiplied(44, 30, 6, 44);
+    pub const ROSE: Color32 = Color32::from_rgb(251, 113, 133); // #FB7185
+    pub const ROSE_DIM: Color32 = Color32::from_rgba_premultiplied(44, 14, 20, 44);
 }
 
 /// Applies the custom obsidian dark theme globally to the `egui::Context`.
@@ -101,7 +101,7 @@ pub fn card_accent(ui: &mut Ui, accent: Color32, add_contents: impl FnOnce(&mut 
 /// Draws a rounded status pill with a subtle tinted background and colored dot.
 pub fn status_pill(ui: &mut Ui, label: &str, color: Color32, pulse_phase: f32) {
     let (bg, fg) = (
-        Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 32),
+        Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 44),
         color,
     );
     Frame::new()
@@ -109,7 +109,7 @@ pub fn status_pill(ui: &mut Ui, label: &str, color: Color32, pulse_phase: f32) {
         .corner_radius(CornerRadius::same(20))
         .stroke(Stroke::new(
             1.0,
-            Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 85),
+            Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 125),
         ))
         .inner_margin(Margin::symmetric(10, 4))
         .show(ui, |ui| {
@@ -140,29 +140,34 @@ pub fn metric_card(ui: &mut Ui, title: &str, value: &str, subtitle: &str, accent
         .fill(Palette::BG_CARD)
         .corner_radius(CornerRadius::same(12))
         .stroke(Stroke::new(1.0, Palette::BORDER))
-        .inner_margin(Margin::same(14))
+        .inner_margin(Margin::same(16))
         .show(ui, |ui| {
-            ui.set_min_width(150.0);
+            ui.set_min_width(210.0);
             ui.vertical(|ui| {
                 ui.horizontal(|ui| {
-                    let (bar, _) = ui.allocate_exact_size(Vec2::new(3.0, 14.0), Sense::hover());
+                    let (bar, _) = ui.allocate_exact_size(Vec2::new(3.5, 14.0), Sense::hover());
                     ui.painter()
                         .rect_filled(bar, CornerRadius::same(2), accent);
                     ui.label(
                         RichText::new(title)
                             .size(11.5)
+                            .strong()
                             .color(Palette::TEXT_SECONDARY),
                     );
                 });
                 ui.add_space(6.0);
                 ui.label(
                     RichText::new(value)
-                        .size(22.0)
+                        .size(23.0)
                         .strong()
                         .color(Palette::TEXT_PRIMARY),
                 );
                 ui.add_space(2.0);
-                ui.label(RichText::new(subtitle).size(11.0).color(Palette::TEXT_MUTED));
+                ui.label(
+                    RichText::new(subtitle)
+                        .size(11.5)
+                        .color(Palette::TEXT_MUTED),
+                );
             });
         });
 }

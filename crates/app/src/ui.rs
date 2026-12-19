@@ -507,7 +507,7 @@ impl DeskflowApp {
                             .show(ui, |ui| {
                                 ui.label(
                                     RichText::new(label).size(12.5).strong().color(if active {
-                                        accent
+                                        Palette::TEXT_PRIMARY
                                     } else {
                                         Palette::TEXT_SECONDARY
                                     }),
@@ -596,7 +596,7 @@ impl DeskflowApp {
 
         ui.add_space(14.0);
 
-        // 4 KPI Metric Cards
+        // 3 KPI Metric Cards
         let avg_rtt = snap
             .peers
             .iter()
@@ -607,13 +607,6 @@ impl DeskflowApp {
 
         ui.horizontal(|ui| {
             metric_card(ui, "LATENCY", &avg_rtt, "LAN keep-alive RTT", Palette::EMERALD);
-            metric_card(
-                ui,
-                "LANG SYNCS",
-                &snap.language_syncs.to_string(),
-                "Alt+Shift / OS switches",
-                Palette::CYAN,
-            );
             metric_card(
                 ui,
                 "INPUT SENT",
@@ -628,73 +621,6 @@ impl DeskflowApp {
                 "UTF-8 text syncs",
                 Palette::AMBER,
             );
-        });
-
-        ui.add_space(14.0);
-
-        // Bidirectional Alt+Shift Quick Control Strip
-        card_accent(ui, Palette::CYAN, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                keycap(ui, "Alt", Palette::CYAN);
-                ui.label(RichText::new("+").size(16.0).strong().color(Palette::TEXT_MUTED));
-                keycap(ui, "Shift", Palette::VIOLET);
-                ui.add_space(10.0);
-                ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new("Bidirectional Language Sync")
-                            .size(14.5)
-                            .strong()
-                            .color(Palette::TEXT_PRIMARY),
-                    );
-                    ui.label(
-                        RichText::new(
-                            "Press Alt + Shift on either Server or Client to switch BOTH PCs to the exact same language.",
-                        )
-                        .size(12.0)
-                        .color(Palette::TEXT_SECONDARY),
-                    );
-                });
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    for lang in &snap.local_languages {
-                        let is_active = (lang.lang_id & 0x03FF) == (snap.local_active_lang & 0x03FF);
-                        let resp = Frame::new()
-                            .fill(if is_active {
-                                Palette::CYAN
-                            } else {
-                                Palette::BG_CARD_ALT
-                            })
-                            .corner_radius(CornerRadius::same(8))
-                            .stroke(Stroke::new(
-                                1.0,
-                                if is_active {
-                                    Palette::CYAN
-                                } else {
-                                    Palette::BORDER
-                                },
-                            ))
-                            .inner_margin(Margin::symmetric(12, 6))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(&lang.short_code)
-                                        .size(13.0)
-                                        .strong()
-                                        .color(if is_active {
-                                            Palette::BG_BASE
-                                        } else {
-                                            Palette::TEXT_PRIMARY
-                                        }),
-                                );
-                            })
-                            .response
-                            .interact(egui::Sense::click());
-                        if resp.clicked() {
-                            self.engine.trigger_language_switch(lang.lang_id);
-                        }
-                    }
-                });
-            });
         });
 
         ui.add_space(14.0);
@@ -721,7 +647,7 @@ impl DeskflowApp {
                 &mut self.config.layout,
                 snap,
                 &self.config.screen_name,
-                210.0,
+                270.0,
                 true,
                 pulse_phase,
             ) {
