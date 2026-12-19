@@ -680,7 +680,7 @@ impl DeskflowApp {
                         .color(Palette::TEXT_PRIMARY),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Edit Layout →").clicked() {
+                    if ui.button("Edit Layout").clicked() {
                         self.tab = NavTab::Screens;
                     }
                 });
