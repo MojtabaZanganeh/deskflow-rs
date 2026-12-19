@@ -1,6 +1,6 @@
 use deskflow_rs_core::{
-    layout_display_name, layout_short_code, EngineCommand, EngineHandle, EngineSnapshot, LogLevel,
-    RunState,
+    layout_display_name, layout_short_code, startup, EngineCommand, EngineHandle, EngineSnapshot,
+    LogLevel, RunState,
 };
 use deskflow_rs_protocol::{AppConfig, AppRole, LanguageSyncMode, ScreenLayout};
 use egui::{CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, TextEdit, Ui, Vec2};
@@ -10,6 +10,7 @@ use crate::theme::{
     Palette,
 };
 use crate::topology_ui::draw_topology_canvas;
+use crate::tray::{TrayEvent, TrayHandle};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NavTab {
@@ -53,6 +54,8 @@ enum LogFilter {
 pub struct DeskflowApp {
     config: AppConfig,
     engine: EngineHandle,
+    tray: TrayHandle,
+    allow_quit: bool,
     tab: NavTab,
     port_text: String,
     log_filter: LogFilter,
@@ -62,13 +65,22 @@ pub struct DeskflowApp {
 }
 
 impl DeskflowApp {
-    pub fn new() -> Self {
-        let config_path = AppConfig::default_path();
-        let config = AppConfig::load_from(&config_path);
+    pub fn new(mut config: AppConfig, tray: TrayHandle) -> Self {
+        // Keep UI toggle synchronized with the real Windows Registry Run key
+        config.launch_at_startup = startup::is_startup_enabled();
         let port_text = config.port.to_string();
+        let mut engine = EngineHandle::new();
+
+        // Automatically start Server or connect Client on launch, matching Deskflow
+        if config.auto_start_engine {
+            engine.start(config.clone());
+        }
+
         Self {
             config,
-            engine: EngineHandle::new(),
+            engine,
+            tray,
+            allow_quit: false,
             tab: NavTab::Overview,
             port_text,
             log_filter: LogFilter::All,
@@ -76,6 +88,24 @@ impl DeskflowApp {
             auto_scroll_logs: true,
             save_toast: None,
         }
+    }
+
+    fn apply_startup_setting(&mut self, ctx: &egui::Context) {
+        let msg = match startup::set_startup_enabled(self.config.launch_at_startup) {
+            Ok(()) => {
+                if self.config.launch_at_startup {
+                    "Added to Windows startup".to_string()
+                } else {
+                    "Removed from Windows startup".to_string()
+                }
+            }
+            Err(e) => {
+                self.config.launch_at_startup = startup::is_startup_enabled();
+                format!("Startup error: {}", e)
+            }
+        };
+        let _ = self.config.save_to(&AppConfig::default_path());
+        self.save_toast = Some((msg, ctx.input(|i| i.time) + 3.0));
     }
 
     fn save_config(&mut self, ctx: &egui::Context) {
@@ -109,6 +139,38 @@ impl DeskflowApp {
 
 impl eframe::App for DeskflowApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Handle System Tray events (works even while window is hidden)
+        while let Ok(ev) = self.tray.rx.try_recv() {
+            match ev {
+                TrayEvent::Show => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                TrayEvent::ToggleEngine => {
+                    self.toggle_engine();
+                }
+                TrayEvent::CycleLanguage => {
+                    if self.engine.is_running() {
+                        self.engine.send_command(EngineCommand::CycleLanguage);
+                    }
+                }
+                TrayEvent::Quit => {
+                    self.allow_quit = true;
+                    self.engine.stop();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+
+        // Intercept window close (X) to minimize to System Tray just like Deskflow
+        if ctx.input(|i| i.viewport().close_requested())
+            && self.config.minimize_to_tray
+            && !self.allow_quit
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+
         let now = ctx.input(|i| i.time);
         let pulse_phase = (now * 0.75).fract() as f32;
         let snap = self.engine.snapshot();
@@ -1062,6 +1124,46 @@ impl DeskflowApp {
     }
 
     fn render_settings(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        card_accent(ui, Palette::VIOLET, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new("Startup & System Tray (Like Original Deskflow)")
+                    .size(14.5)
+                    .strong()
+                    .color(Palette::TEXT_PRIMARY),
+            );
+            ui.add_space(10.0);
+
+            if setting_toggle_row_changed(
+                ui,
+                "Launch at Windows startup",
+                "Registers Deskflow RS in HKCU\\...\\Run with --minimized (no admin required).",
+                &mut self.config.launch_at_startup,
+            ) {
+                self.apply_startup_setting(ctx);
+            }
+            setting_toggle_row(
+                ui,
+                "Auto-start Server / Client on launch",
+                "Immediately begin sharing or connecting as soon as Deskflow RS opens.",
+                &mut self.config.auto_start_engine,
+            );
+            setting_toggle_row(
+                ui,
+                "Minimize to System Tray on close (X)",
+                "Keep sharing and Alt+Shift sync running silently in the notification area.",
+                &mut self.config.minimize_to_tray,
+            );
+            setting_toggle_row(
+                ui,
+                "Always start minimized in tray",
+                "Hide the main window on every launch (double-click tray icon to open).",
+                &mut self.config.start_minimized,
+            );
+        });
+
+        ui.add_space(14.0);
+
         card(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(
@@ -1255,8 +1357,15 @@ impl DeskflowApp {
 }
 
 fn setting_toggle_row(ui: &mut Ui, title: &str, desc: &str, value: &mut bool) {
+    let _ = setting_toggle_row_changed(ui, title, desc, value);
+}
+
+fn setting_toggle_row_changed(ui: &mut Ui, title: &str, desc: &str, value: &mut bool) -> bool {
+    let mut changed = false;
     ui.horizontal(|ui| {
-        toggle_switch(ui, value);
+        if toggle_switch(ui, value).changed() {
+            changed = true;
+        }
         ui.add_space(6.0);
         ui.vertical(|ui| {
             ui.label(
@@ -1273,4 +1382,5 @@ fn setting_toggle_row(ui: &mut Ui, title: &str, desc: &str, value: &mut bool) {
         });
     });
     ui.add_space(6.0);
+    changed
 }

@@ -64,6 +64,10 @@ impl LanguageSyncMode {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Persistent user configuration for Deskflow RS.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -86,6 +90,18 @@ pub struct AppConfig {
     pub fallback_hotkey_pulse: bool,
     /// Also switch the server's own layout when Alt+Shift is pressed while controlling a client.
     pub sync_server_when_on_client: bool,
+    /// Register Deskflow RS in Windows startup (`HKCU\...\Run`).
+    #[serde(default)]
+    pub launch_at_startup: bool,
+    /// Automatically start the Server or connect Client when Deskflow RS launches.
+    #[serde(default = "default_true")]
+    pub auto_start_engine: bool,
+    /// Start hidden inside the Windows System Tray.
+    #[serde(default)]
+    pub start_minimized: bool,
+    /// Clicking the window close (X) button hides to System Tray instead of quitting.
+    #[serde(default = "default_true")]
+    pub minimize_to_tray: bool,
     /// Screen layout graph used by the Server for edge switching and the topology canvas.
     pub layout: ScreenLayout,
 }
@@ -112,6 +128,10 @@ impl Default for AppConfig {
             sync_os_layout_changes: true,
             fallback_hotkey_pulse: true,
             sync_server_when_on_client: true,
+            launch_at_startup: false,
+            auto_start_engine: true,
+            start_minimized: false,
+            minimize_to_tray: true,
             layout: ScreenLayout::default_pair(&host, "CLIENT-PC"),
         }
     }
