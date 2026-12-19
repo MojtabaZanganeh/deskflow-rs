@@ -24,9 +24,16 @@ fn main() -> eframe::Result<()> {
     let config = AppConfig::load_from(&AppConfig::default_path());
     let start_hidden = launched_minimized || config.start_minimized;
 
+    let icon = egui::IconData {
+        rgba: tray::build_app_icon_rgba(32),
+        width: 32,
+        height: 32,
+    };
+
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(WINDOW_TITLE)
+            .with_icon(std::sync::Arc::new(icon))
             .with_inner_size([1180.0, 760.0])
             .with_min_inner_size([920.0, 620.0])
             .with_visible(!start_hidden),
