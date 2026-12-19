@@ -62,6 +62,7 @@ pub struct DeskflowApp {
     log_search: String,
     auto_scroll_logs: bool,
     save_toast: Option<(String, f64)>,
+    restarting_until: Option<f64>,
 }
 
 impl DeskflowApp {
@@ -87,6 +88,7 @@ impl DeskflowApp {
             log_search: String::new(),
             auto_scroll_logs: true,
             save_toast: None,
+            restarting_until: None,
         }
     }
 
@@ -123,6 +125,7 @@ impl DeskflowApp {
     }
 
     fn toggle_engine(&mut self) {
+        self.restarting_until = None;
         if self.engine.is_running() {
             self.engine.stop();
         } else {
@@ -130,9 +133,11 @@ impl DeskflowApp {
         }
     }
 
-    fn restart_engine(&mut self) {
+    fn restart_engine(&mut self, ctx: &egui::Context) {
+        let now = ctx.input(|i| i.time);
         self.engine.stop();
-        self.start_engine_with_saved_port();
+        self.restarting_until = Some(now + 0.7);
+        self.save_toast = Some(("Restarting...".to_string(), now + 1.5));
     }
 
     fn start_engine_with_saved_port(&mut self) {
@@ -181,10 +186,23 @@ impl eframe::App for DeskflowApp {
         }
 
         let now = ctx.input(|i| i.time);
+
+        // Complete visual restart transition after brief stop pause
+        if let Some(until) = self.restarting_until {
+            if now >= until {
+                self.restarting_until = None;
+                self.start_engine_with_saved_port();
+                self.save_toast = Some(("Restarted".to_string(), now + 2.2));
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(40));
+            }
+        }
+
         let pulse_phase = (now * 0.75).fract() as f32;
         let snap = self.engine.snapshot();
 
-        if self.engine.is_running() || snap.run_state.is_active() {
+        if self.engine.is_running() || snap.run_state.is_active() || self.restarting_until.is_some()
+        {
             ctx.request_repaint_after(std::time::Duration::from_millis(60));
         }
 
@@ -256,8 +274,9 @@ impl DeskflowApp {
         ui.add_space(18.0);
 
         // Live status mini-card
-        let (state_label, state_color, is_pulsing) = if snap.is_paused && snap.run_state.is_active()
-        {
+        let (state_label, state_color, is_pulsing) = if self.restarting_until.is_some() {
+            ("Restarting", Palette::AMBER, true)
+        } else if snap.is_paused && snap.run_state.is_active() {
             ("Paused", Palette::AMBER, false)
         } else {
             let color = match snap.run_state {
@@ -433,59 +452,65 @@ impl DeskflowApp {
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let running = self.engine.is_running();
-                let (btn_label, btn_color) = if running {
-                    (
-                        match self.config.role {
-                            AppRole::Server => "Stop Server",
-                            AppRole::Client => "Disconnect",
-                        },
-                        Palette::ROSE,
-                    )
+                let restarting = self.restarting_until.is_some();
+
+                if restarting {
+                    status_pill(ui, "RESTARTING", Palette::AMBER, _pulse_phase);
                 } else {
-                    (
-                        match self.config.role {
-                            AppRole::Server => "Start Server",
-                            AppRole::Client => "Connect",
-                        },
-                        Palette::CYAN,
-                    )
-                };
+                    let (btn_label, btn_color) = if running {
+                        (
+                            match self.config.role {
+                                AppRole::Server => "Stop Server",
+                                AppRole::Client => "Disconnect",
+                            },
+                            Palette::ROSE,
+                        )
+                    } else {
+                        (
+                            match self.config.role {
+                                AppRole::Server => "Start Server",
+                                AppRole::Client => "Connect",
+                            },
+                            Palette::CYAN,
+                        )
+                    };
 
-                if primary_button(ui, btn_label, btn_color, Vec2::new(132.0, 38.0)).clicked() {
-                    self.toggle_engine();
-                }
-
-                if running {
-                    if secondary_button(ui, "Restart", Palette::CYAN, Vec2::new(88.0, 38.0))
-                        .clicked()
-                    {
-                        self.restart_engine();
+                    if primary_button(ui, btn_label, btn_color, Vec2::new(132.0, 38.0)).clicked() {
+                        self.toggle_engine();
                     }
 
-                    if self.config.role == AppRole::Server {
-                        let (pause_lbl, pause_accent) = if snap.is_paused {
-                            ("Resume", Palette::EMERALD)
-                        } else {
-                            ("Pause", Palette::AMBER)
-                        };
-                        if secondary_button(ui, pause_lbl, pause_accent, Vec2::new(84.0, 38.0))
+                    if running {
+                        if secondary_button(ui, "Restart", Palette::CYAN, Vec2::new(88.0, 38.0))
                             .clicked()
                         {
-                            self.engine.send_command(EngineCommand::TogglePause);
+                            self.restart_engine(ui.ctx());
                         }
 
-                        if snap.is_paused {
-                            status_pill(ui, "PAUSED", Palette::AMBER, -1.0);
-                        } else if snap.active_screen != self.config.screen_name {
-                            if secondary_button(
-                                ui,
-                                "Home",
-                                Palette::VIOLET,
-                                Vec2::new(72.0, 38.0),
-                            )
-                            .clicked()
+                        if self.config.role == AppRole::Server {
+                            let (pause_lbl, pause_accent) = if snap.is_paused {
+                                ("Resume", Palette::EMERALD)
+                            } else {
+                                ("Pause", Palette::AMBER)
+                            };
+                            if secondary_button(ui, pause_lbl, pause_accent, Vec2::new(84.0, 38.0))
+                                .clicked()
                             {
-                                self.engine.send_command(EngineCommand::ReturnToServer);
+                                self.engine.send_command(EngineCommand::TogglePause);
+                            }
+
+                            if snap.is_paused {
+                                status_pill(ui, "PAUSED", Palette::AMBER, -1.0);
+                            } else if snap.active_screen != self.config.screen_name {
+                                if secondary_button(
+                                    ui,
+                                    "Home",
+                                    Palette::VIOLET,
+                                    Vec2::new(72.0, 38.0),
+                                )
+                                .clicked()
+                                {
+                                    self.engine.send_command(EngineCommand::ReturnToServer);
+                                }
                             }
                         }
                     }
@@ -569,13 +594,7 @@ impl DeskflowApp {
                             .color(Palette::TEXT_SECONDARY),
                     );
                     ui.add_space(4.0);
-                    ui.add(
-                        TextEdit::singleline(&mut self.config.screen_name)
-                            .desired_width(240.0)
-                            .min_size(Vec2::new(220.0, 36.0))
-                            .margin(Margin::symmetric(12, 8))
-                            .font(egui::FontId::proportional(13.5)),
-                    );
+                    centered_input(ui, &mut self.config.screen_name, 240.0);
                 });
 
                 ui.add_space(14.0);
@@ -589,13 +608,7 @@ impl DeskflowApp {
                                 .color(Palette::TEXT_SECONDARY),
                         );
                         ui.add_space(4.0);
-                        ui.add(
-                            TextEdit::singleline(&mut self.config.bind_addr)
-                                .desired_width(220.0)
-                                .min_size(Vec2::new(200.0, 36.0))
-                                .margin(Margin::symmetric(12, 8))
-                                .font(egui::FontId::proportional(13.5)),
-                        );
+                        centered_input(ui, &mut self.config.bind_addr, 220.0);
                     });
                 } else {
                     ui.vertical(|ui| {
@@ -606,13 +619,7 @@ impl DeskflowApp {
                                 .color(Palette::TEXT_SECONDARY),
                         );
                         ui.add_space(4.0);
-                        ui.add(
-                            TextEdit::singleline(&mut self.config.server_addr)
-                                .desired_width(220.0)
-                                .min_size(Vec2::new(200.0, 36.0))
-                                .margin(Margin::symmetric(12, 8))
-                                .font(egui::FontId::proportional(13.5)),
-                        );
+                        centered_input(ui, &mut self.config.server_addr, 220.0);
                     });
                 }
 
@@ -626,13 +633,7 @@ impl DeskflowApp {
                             .color(Palette::TEXT_SECONDARY),
                     );
                     ui.add_space(4.0);
-                    ui.add(
-                        TextEdit::singleline(&mut self.port_text)
-                            .desired_width(110.0)
-                            .min_size(Vec2::new(100.0, 36.0))
-                            .margin(Margin::symmetric(12, 8))
-                            .font(egui::FontId::proportional(13.5)),
-                    );
+                    centered_input(ui, &mut self.port_text, 110.0);
                 });
             });
         });
@@ -1279,6 +1280,17 @@ impl DeskflowApp {
                     });
             });
     }
+}
+
+fn centered_input(ui: &mut Ui, text: &mut String, width: f32) {
+    // Symmetric vertical margin without a forced min_size keeps single-line text vertically centered.
+    ui.add(
+        TextEdit::singleline(text)
+            .desired_width(width)
+            .margin(Margin::symmetric(12, 10))
+            .vertical_align(egui::Align::Center)
+            .font(egui::FontId::proportional(13.5)),
+    );
 }
 
 fn setting_toggle_row(ui: &mut Ui, title: &str, desc: &str, value: &mut bool) {
