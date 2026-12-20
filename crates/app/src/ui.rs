@@ -201,6 +201,26 @@ impl eframe::App for DeskflowApp {
         let pulse_phase = (now * 0.75).fract() as f32;
         let snap = self.engine.snapshot();
 
+        // Automatically replace the offline "CLIENT-PC" placeholder in the visual topology
+        // with the real connected client name so edge arrangement matches what the user sees.
+        if self.config.role == AppRole::Server {
+            let mut layout_changed = false;
+            for peer in &snap.peers {
+                let already_exists = self.config.layout.nodes.iter().any(|n| n.name == peer.name);
+                if !already_exists {
+                    self.config
+                        .layout
+                        .ensure_client(&peer.name, peer.width, peer.height);
+                    layout_changed = true;
+                }
+            }
+            if layout_changed {
+                let _ = self.config.save_to(&AppConfig::default_path());
+                self.engine
+                    .send_command(EngineCommand::UpdateLayout(self.config.layout.clone()));
+            }
+        }
+
         if self.engine.is_running() || snap.run_state.is_active() || self.restarting_until.is_some()
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(60));

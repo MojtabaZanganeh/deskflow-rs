@@ -73,6 +73,7 @@ struct ActiveRemote {
     norm_y: f32,
     width: i32,
     height: i32,
+    entered_at: Instant,
 }
 
 fn now_ms() -> u64 {
@@ -558,20 +559,33 @@ pub fn run_server(
                     if paused {
                         continue;
                     }
+                    let bounds = virtual_screen_bounds();
                     if let Some(remote) = active_remote.as_mut() {
+                        // Drop stale queued warp spikes immediately after entering a client
+                        if dx == 0 && dy == 0 {
+                            continue;
+                        }
+                        if remote.entered_at.elapsed() < Duration::from_millis(65)
+                            && (dx.abs() > 350 || dy.abs() > 350)
+                        {
+                            continue;
+                        }
+
                         // Update virtual cursor on client screen
                         let w = remote.width.max(1) as f32;
                         let h = remote.height.max(1) as f32;
                         let raw_nx = remote.norm_x + (dx as f32 / w);
                         let raw_ny = remote.norm_y + (dy as f32 / h);
 
-                        // Check if cursor crossed back onto the Server
-                        let returned = match remote.exit_edge {
-                            Edge::Right => raw_nx < 0.0,
-                            Edge::Left => raw_nx > 1.0,
-                            Edge::Bottom => raw_ny < 0.0,
-                            Edge::Top => raw_ny > 1.0,
-                        };
+                        // Check if cursor crossed back onto the Server (ignore during short entry grace window)
+                        let allow_return = remote.entered_at.elapsed() >= Duration::from_millis(80);
+                        let returned = allow_return
+                            && match remote.exit_edge {
+                                Edge::Right => raw_nx < 0.0,
+                                Edge::Left => raw_nx > 1.0,
+                                Edge::Bottom => raw_ny < 0.0,
+                                Edge::Top => raw_ny > 1.0,
+                            };
 
                         if returned {
                             let return_x = match remote.exit_edge {
@@ -612,22 +626,28 @@ pub fn run_server(
                             }
                         }
                     } else if !clients.is_empty() && Instant::now() >= edge_cooldown_until {
-                        // Detect if server cursor hit a configured neighbor edge
-                        let hit_edge = if x >= bounds.x + bounds.width - 2 {
+                        // Detect if server cursor hit a screen edge
+                        let hit_edge = if x >= bounds.x + bounds.width - 3 {
                             Some(Edge::Right)
-                        } else if x <= bounds.x + 1 {
+                        } else if x <= bounds.x + 2 {
                             Some(Edge::Left)
-                        } else if y >= bounds.y + bounds.height - 2 {
+                        } else if y >= bounds.y + bounds.height - 3 {
                             Some(Edge::Bottom)
-                        } else if y <= bounds.y + 1 {
+                        } else if y <= bounds.y + 2 {
                             Some(Edge::Top)
                         } else {
                             None
                         };
 
                         if let Some(edge) = hit_edge {
-                            if let Some(neighbor) = layout.neighbor(&config.screen_name, edge) {
-                                let target_name = neighbor.name.clone();
+                            // Always skip offline placeholder nodes so real connected clients receive control!
+                            let matched_node = layout
+                                .neighbor_matching(&config.screen_name, edge, |n| {
+                                    clients.values().any(|c| c.name == n.name)
+                                })
+                                .map(|n| n.name.clone());
+
+                            if let Some(target_name) = matched_node {
                                 if let Some((&cid, client)) =
                                     clients.iter().find(|(_, c)| c.name == target_name)
                                 {
@@ -639,10 +659,10 @@ pub fn run_server(
 
                                     let park_x = bounds.x + bounds.width / 2;
                                     let park_y = bounds.y + bounds.height / 2;
-                                    set_cursor_pos(park_x, park_y);
-                                    set_park_point(park_x, park_y);
                                     capturing.store(true, Ordering::SeqCst);
                                     sync_capture_flag(true);
+                                    set_cursor_pos(park_x, park_y);
+                                    set_park_point(park_x, park_y);
 
                                     let srv_lang = get_active_lang_id();
                                     let _ = client.send(&Message::ScreenEnter {
@@ -659,6 +679,7 @@ pub fn run_server(
                                         norm_y: entry_y,
                                         width: client.width,
                                         height: client.height,
+                                        entered_at: Instant::now(),
                                     });
                                     set_active_screen(&state, &target_name, &clients, Some(cid));
                                     log(

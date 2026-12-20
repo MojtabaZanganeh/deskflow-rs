@@ -72,11 +72,25 @@ impl ScreenLayout {
         }
     }
 
-    /// Ensures a node exists for `name` (placed to the right of the server if new).
+    /// Ensures a node exists for `name`.
+    ///
+    /// If the default offline `"CLIENT-PC"` placeholder node is still present,
+    /// it is seamlessly renamed/replaced in place so the very first real client
+    /// immediately sits directly adjacent to the server at `(1.0, 0.0)`.
     pub fn ensure_client(&mut self, name: &str, width: i32, height: i32) {
         if let Some(node) = self.nodes.iter_mut().find(|n| n.name == name) {
             node.width = width;
             node.height = height;
+            return;
+        }
+        if let Some(placeholder) = self
+            .nodes
+            .iter_mut()
+            .find(|n| !n.is_server && n.name == "CLIENT-PC")
+        {
+            placeholder.name = name.to_string();
+            placeholder.width = width;
+            placeholder.height = height;
             return;
         }
         let max_x = self
@@ -117,11 +131,25 @@ impl ScreenLayout {
 
     /// Finds the closest neighbor screen off `edge` from `from_name`.
     pub fn neighbor(&self, from_name: &str, edge: Edge) -> Option<&ScreenNode> {
+        self.neighbor_matching(from_name, edge, |_| true)
+    }
+
+    /// Finds the closest neighbor screen off `edge` from `from_name` that satisfies `predicate`.
+    /// Used by the server to skip offline placeholder nodes and route straight to connected clients.
+    pub fn neighbor_matching<F>(
+        &self,
+        from_name: &str,
+        edge: Edge,
+        mut predicate: F,
+    ) -> Option<&ScreenNode>
+    where
+        F: FnMut(&ScreenNode) -> bool,
+    {
         let origin = self.nodes.iter().find(|n| n.name == from_name)?;
 
         self.nodes
             .iter()
-            .filter(|n| n.name != from_name)
+            .filter(|n| n.name != from_name && predicate(n))
             .filter_map(|candidate| {
                 let dx = candidate.grid_x - origin.grid_x;
                 let dy = candidate.grid_y - origin.grid_y;
@@ -173,5 +201,23 @@ mod tests {
         assert_eq!(layout.neighbor("SERVER", Edge::Right).unwrap().name, "CLIENT");
         assert_eq!(layout.neighbor("CLIENT", Edge::Left).unwrap().name, "SERVER");
         assert!(layout.neighbor("SERVER", Edge::Left).is_none());
+    }
+
+    #[test]
+    fn replaces_default_placeholder_and_skips_offline_nodes() {
+        let mut layout = ScreenLayout::default_pair("SERVER", "CLIENT-PC");
+        layout.ensure_client("LAPTOP-1", 1920, 1080);
+        assert_eq!(layout.nodes.len(), 2);
+        assert_eq!(
+            layout.neighbor("SERVER", Edge::Right).unwrap().name,
+            "LAPTOP-1"
+        );
+
+        let mut layout2 = ScreenLayout::default_pair("SERVER", "OFFLINE-BOX");
+        layout2.ensure_client("LIVE-PC", 1920, 1080);
+        let online = layout2
+            .neighbor_matching("SERVER", Edge::Right, |n| n.name == "LIVE-PC")
+            .unwrap();
+        assert_eq!(online.name, "LIVE-PC");
     }
 }
