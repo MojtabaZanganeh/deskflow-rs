@@ -19,6 +19,67 @@ use std::thread;
 
 use deskflow_rs_protocol::{AppConfig, AppRole};
 
+/// Returns local IPv4 LAN addresses sorted so primary home/office LAN IPs
+/// (e.g., `192.168.1.x`) appear first and loopback/link-local addresses are skipped.
+pub fn get_local_lan_ips() -> Vec<String> {
+    use std::net::{IpAddr, ToSocketAddrs, UdpSocket};
+
+    let mut ips: Vec<String> = Vec::new();
+    let host = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_default();
+
+    if !host.is_empty() {
+        if let Ok(addrs) = (host.as_str(), 0u16).to_socket_addrs() {
+            for addr in addrs {
+                if let IpAddr::V4(v4) = addr.ip() {
+                    if !v4.is_loopback() && !v4.is_link_local() {
+                        let s = v4.to_string();
+                        if !ips.contains(&s) {
+                            ips.push(s);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback probe (sends zero packets) in case hostname resolution missed an adapter
+    if ips.is_empty() {
+        for target in ["192.168.1.1:80", "192.168.0.1:80", "8.8.8.8:80"] {
+            if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+                if sock.connect(target).is_ok() {
+                    if let Ok(local) = sock.local_addr() {
+                        if let IpAddr::V4(v4) = local.ip() {
+                            if !v4.is_loopback() && !v4.is_link_local() {
+                                let s = v4.to_string();
+                                if !ips.contains(&s) {
+                                    ips.push(s);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Sort so real LAN addresses (192.168.x.x except VirtualBox .56.x) come first
+    ips.sort_by_key(|ip| {
+        if ip.starts_with("192.168.") && !ip.starts_with("192.168.56.") {
+            0
+        } else if ip.starts_with("172.") {
+            1
+        } else if ip.starts_with("10.") {
+            2
+        } else {
+            3
+        }
+    });
+
+    ips
+}
+
 /// Thread-safe handle driving either the Server or Client engine from the GUI.
 pub struct EngineHandle {
     state: Arc<Mutex<EngineSnapshot>>,

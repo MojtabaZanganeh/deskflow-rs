@@ -125,13 +125,15 @@ pub fn download_and_launch_update(info: &ReleaseInfo) -> Result<PathBuf, String>
     {
         use std::process::Command;
         if info.is_installer {
+            let log_arg = format!("/LOG={}", dest_dir.join("install.log").display());
             Command::new(&dest_path)
                 .args([
                     "/VERYSILENT",
                     "/SUPPRESSMSGBOXES",
                     "/NORESTART",
                     "/CLOSEAPPLICATIONS",
-                    "/RESTARTAPPLICATIONS",
+                    "/FORCECLOSEAPPLICATIONS",
+                    &log_arg,
                 ])
                 .spawn()
                 .map_err(|e| format!("Failed to launch installer: {}", e))?;

@@ -81,6 +81,7 @@ pub struct DeskflowApp {
     update_state: Arc<Mutex<UpdateUiState>>,
     service_status: ServiceStatus,
     last_service_poll: f64,
+    local_ips: Vec<String>,
 }
 
 impl DeskflowApp {
@@ -114,6 +115,7 @@ impl DeskflowApp {
             update_state,
             service_status,
             last_service_poll: 0.0,
+            local_ips: deskflow_rs_core::get_local_lan_ips(),
         };
 
         if app.config.auto_check_updates {
@@ -489,6 +491,21 @@ impl DeskflowApp {
                             .color(Palette::TEXT_PRIMARY),
                     );
                 });
+                if self.config.role == AppRole::Server {
+                    if let Some(ip) = self.local_ips.first() {
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("IP:").size(11.5).color(Palette::TEXT_MUTED));
+                            ui.label(
+                                RichText::new(ip)
+                                    .size(11.5)
+                                    .strong()
+                                    .monospace()
+                                    .color(Palette::CYAN),
+                            );
+                        });
+                    }
+                }
             });
 
         ui.add_space(18.0);
@@ -830,6 +847,34 @@ impl DeskflowApp {
                     centered_input(ui, &mut self.port_text, 110.0);
                 });
             });
+
+            if self.config.role == AppRole::Server && !self.local_ips.is_empty() {
+                ui.add_space(12.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("This Server IP:")
+                            .size(12.0)
+                            .strong()
+                            .color(Palette::TEXT_SECONDARY),
+                    );
+                    for ip in &self.local_ips {
+                        let endpoint = format!("{}:{}", ip, self.config.port);
+                        compact_badge(ui, &endpoint, Palette::CYAN);
+                    }
+                    if let Some(primary_ip) = self.local_ips.first().cloned() {
+                        if ui.button("Copy IP").clicked() {
+                            ui.ctx().copy_text(primary_ip.clone());
+                            self.save_toast = Some((
+                                format!("Copied {}", primary_ip),
+                                ui.ctx().input(|i| i.time) + 2.2,
+                            ));
+                        }
+                    }
+                    if ui.button("Refresh").clicked() {
+                        self.local_ips = deskflow_rs_core::get_local_lan_ips();
+                    }
+                });
+            }
         });
 
         ui.add_space(14.0);
