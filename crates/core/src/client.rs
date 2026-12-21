@@ -263,8 +263,17 @@ fn run_client_session(
     let mut last_clip_text = String::new();
     let mut clip_msg_seq: u64 = 1;
     let (mut injector, initial_attach) = InputInjector::new();
-    let mut current_desktop = initial_attach.desktop_name.clone();
+    // Only record current_desktop if attach truly succeeded; otherwise keep empty so we retry at boot!
+    let mut current_desktop = if initial_attach.attached {
+        initial_attach.desktop_name.clone()
+    } else {
+        String::new()
+    };
     let mut last_attach_warn_desk = String::new();
+    if initial_attach.attached {
+        // Ensure cursor is visible on the REAL active input desktop as soon as the session starts
+        injector.send(InjectAction::RestoreCursorCenter);
+    }
     if let Ok(mut s) = state.lock() {
         if initial_attach.attached && !initial_attach.desktop_name.is_empty() {
             s.push_log(
@@ -275,7 +284,7 @@ fn run_client_session(
             s.push_log(
                 LogLevel::Warn,
                 format!(
-                    "Input injector could not attach to desktop '{}' (error {})",
+                    "Input injector could not attach to desktop '{}' (error {}) - will retry",
                     initial_attach.desktop_name, initial_attach.win32_error
                 ),
             );
@@ -283,6 +292,9 @@ fn run_client_session(
     }
     let mut last_desktop_poll = Instant::now();
     let mut is_entered = false;
+    let mut pending_recv_count: u64 = 0;
+    let mut last_stats_flush = Instant::now();
+    let mut first_net_msg: Option<Message> = None;
 
     while !stop_flag.load(Ordering::SeqCst) && net_alive.load(Ordering::SeqCst) {
         // 1. Handle GUI commands
@@ -328,11 +340,39 @@ fn run_client_session(
             }
         }
 
-        // 2. Handle incoming messages from server
-        while let Ok(msg) = net_rx.try_recv() {
-            if let Ok(mut s) = state.lock() {
-                s.packets_recv += 1;
+        // 2. Handle incoming messages from server (coalesce MouseMoveAbs for silky-smooth cursor)
+        let mut pending_abs: Option<(f32, f32)> = None;
+        let flush_abs = |pending_abs: &mut Option<(f32, f32)>,
+                         injector: &mut InputInjector,
+                         hooks: &mut HookHandle,
+                         current_desktop: &mut String,
+                         is_entered: bool| {
+            if let Some((norm_x, norm_y)) = pending_abs.take() {
+                if let Some(res) = injector.send(InjectAction::MouseAbs { norm_x, norm_y }) {
+                    if res.attached
+                        && !res.desktop_name.is_empty()
+                        && res.desktop_name != *current_desktop
+                    {
+                        *current_desktop = res.desktop_name.clone();
+                        hooks.stop();
+                        let cap_dummy = Arc::new(AtomicBool::new(false));
+                        *hooks = start_hooks(HookMode::ClientPassive, raw_tx.clone(), cap_dummy);
+                        if res.desktop_name.eq_ignore_ascii_case("Winlogon") && is_entered {
+                            injector.send(InjectAction::RestoreCursorCenter);
+                        }
+                        if let Ok(mut s) = state.lock() {
+                            s.push_log(
+                                LogLevel::Info,
+                                format!("Switched input desktop -> '{}'", res.desktop_name),
+                            );
+                        }
+                    }
+                }
             }
+        };
+
+        while let Some(msg) = first_net_msg.take().or_else(|| net_rx.try_recv().ok()) {
+            pending_recv_count += 1;
             match msg {
                 Message::KeepAlive { ts_ms } => {
                     send_msg(&Message::KeepAliveAck { ts_ms });
@@ -342,6 +382,7 @@ fn run_client_session(
                     norm_y,
                     active_lang,
                 } => {
+                    pending_abs = None;
                     is_entered = true;
                     if let Some(res) = injector.send(InjectAction::MouseAbs { norm_x, norm_y }) {
                         if res.attached && !res.desktop_name.is_empty() {
@@ -366,6 +407,13 @@ fn run_client_session(
                     }
                 }
                 Message::ScreenLeave => {
+                    flush_abs(
+                        &mut pending_abs,
+                        &mut injector,
+                        hooks,
+                        &mut current_desktop,
+                        is_entered,
+                    );
                     injector.send(InjectAction::ReleaseAllKeys);
                     // Only hide the client cursor when returning control after a real ScreenEnter
                     if is_entered {
@@ -380,25 +428,16 @@ fn run_client_session(
                     }
                 }
                 Message::MouseMoveAbs { norm_x, norm_y } => {
-                    if let Some(res) = injector.send(InjectAction::MouseAbs { norm_x, norm_y }) {
-                        if res.attached && !res.desktop_name.is_empty() && res.desktop_name != current_desktop {
-                            current_desktop = res.desktop_name.clone();
-                            hooks.stop();
-                            let cap_dummy = Arc::new(AtomicBool::new(false));
-                            *hooks = start_hooks(HookMode::ClientPassive, raw_tx.clone(), cap_dummy);
-                            if res.desktop_name.eq_ignore_ascii_case("Winlogon") && is_entered {
-                                injector.send(InjectAction::RestoreCursorCenter);
-                            }
-                            if let Ok(mut s) = state.lock() {
-                                s.push_log(
-                                    LogLevel::Info,
-                                    format!("Switched input desktop -> '{}'", res.desktop_name),
-                                );
-                            }
-                        }
-                    }
+                    pending_abs = Some((norm_x, norm_y));
                 }
                 Message::MouseMoveRel { dx, dy } => {
+                    flush_abs(
+                        &mut pending_abs,
+                        &mut injector,
+                        hooks,
+                        &mut current_desktop,
+                        is_entered,
+                    );
                     if let Some(res) = injector.send(InjectAction::MouseRel { dx, dy }) {
                         if res.attached && !res.desktop_name.is_empty() && res.desktop_name != current_desktop {
                             current_desktop = res.desktop_name.clone();
@@ -418,9 +457,23 @@ fn run_client_session(
                     }
                 }
                 Message::MouseButton { button, pressed } => {
+                    flush_abs(
+                        &mut pending_abs,
+                        &mut injector,
+                        hooks,
+                        &mut current_desktop,
+                        is_entered,
+                    );
                     injector.send(InjectAction::MouseButton { button, pressed });
                 }
                 Message::MouseWheel { dx, dy } => {
+                    flush_abs(
+                        &mut pending_abs,
+                        &mut injector,
+                        hooks,
+                        &mut current_desktop,
+                        is_entered,
+                    );
                     injector.send(InjectAction::MouseWheel { dx, dy });
                 }
                 Message::KeyEvent {
@@ -429,6 +482,13 @@ fn run_client_session(
                     extended,
                     pressed,
                 } => {
+                    flush_abs(
+                        &mut pending_abs,
+                        &mut injector,
+                        hooks,
+                        &mut current_desktop,
+                        is_entered,
+                    );
                     if let Some(res) = injector.send(InjectAction::Key {
                         vk,
                         scan,
@@ -450,6 +510,13 @@ fn run_client_session(
                     }
                 }
                 Message::ReleaseAllKeys => {
+                    flush_abs(
+                        &mut pending_abs,
+                        &mut injector,
+                        hooks,
+                        &mut current_desktop,
+                        is_entered,
+                    );
                     injector.send(InjectAction::ReleaseAllKeys);
                 }
                 Message::LanguageSync {
@@ -515,6 +582,23 @@ fn run_client_session(
                 }
                 _ => {}
             }
+        }
+
+        // Flush latest coalesced mouse position immediately before any polling work
+        flush_abs(
+            &mut pending_abs,
+            &mut injector,
+            hooks,
+            &mut current_desktop,
+            is_entered,
+        );
+
+        if pending_recv_count > 0 && last_stats_flush.elapsed() >= Duration::from_millis(50) {
+            if let Ok(mut s) = state.lock() {
+                s.packets_recv += pending_recv_count;
+            }
+            pending_recv_count = 0;
+            last_stats_flush = Instant::now();
         }
 
         // 3. Detect local physical Alt+Shift presses on the CLIENT keyboard!
@@ -609,12 +693,16 @@ fn run_client_session(
         }
 
         // 6. Seamlessly follow Windows desktop switches (Winlogon pre-login / Lock Screen / UAC <-> Default)
+        // Also retry automatically if initial attach at boot failed before Windows finished initializing!
         if last_desktop_poll.elapsed() >= Duration::from_millis(100) {
             last_desktop_poll = Instant::now();
             let active_desk = input_desktop_name();
-            if !active_desk.is_empty() && active_desk != current_desktop {
+            if !active_desk.is_empty()
+                && (active_desk != current_desktop || !injector.last_attach_ok)
+            {
                 let res = injector.reattach();
                 if res.attached {
+                    let prev_desk = std::mem::take(&mut current_desktop);
                     current_desktop = if res.desktop_name.is_empty() {
                         active_desk.clone()
                     } else {
@@ -624,8 +712,14 @@ fn run_client_session(
                     hooks.stop();
                     let cap_dummy = Arc::new(AtomicBool::new(false));
                     *hooks = start_hooks(HookMode::ClientPassive, raw_tx.clone(), cap_dummy);
-                    // Make the pointer immediately visible when UAC Secure Desktop appears
-                    if current_desktop.eq_ignore_ascii_case("Winlogon") && is_entered {
+                    // Make the pointer immediately visible on boot attach, after login (Winlogon -> Default),
+                    // or when UAC Secure Desktop appears while controlling the client.
+                    let became_visible_after_boot = prev_desk.is_empty();
+                    let logged_in_to_default = prev_desk.eq_ignore_ascii_case("Winlogon")
+                        && current_desktop.eq_ignore_ascii_case("Default");
+                    let entered_uac =
+                        current_desktop.eq_ignore_ascii_case("Winlogon") && is_entered;
+                    if became_visible_after_boot || logged_in_to_default || entered_uac {
                         injector.send(InjectAction::RestoreCursorCenter);
                     }
                     if let Ok(mut s) = state.lock() {
@@ -649,7 +743,10 @@ fn run_client_session(
             }
         }
 
-        thread::sleep(Duration::from_millis(4));
+        // Event-driven wait: wakes in <0.1ms on any incoming server mouse/key frame (no 15.6ms sleep lag!)
+        if let Ok(msg) = net_rx.recv_timeout(Duration::from_millis(4)) {
+            first_net_msg = Some(msg);
+        }
     }
 
     if let Some(h) = reader_handle {

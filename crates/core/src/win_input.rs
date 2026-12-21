@@ -923,8 +923,8 @@ mod platform {
 
     /// Injects an absolute mouse move using normalized `(0.0..=1.0)` coordinates.
     pub fn inject_mouse_abs_checked(norm_x: f32, norm_y: f32) -> bool {
-        let nx = (norm_x.clamp(0.0, 1.0) * 65535.0) as i32;
-        let ny = (norm_y.clamp(0.0, 1.0) * 65535.0) as i32;
+        let nx = (norm_x.clamp(0.0, 1.0) * 65535.0).round() as i32;
+        let ny = (norm_y.clamp(0.0, 1.0) * 65535.0).round() as i32;
         let input = INPUT {
             r#type: INPUT_MOUSE,
             Anonymous: INPUT_0 {

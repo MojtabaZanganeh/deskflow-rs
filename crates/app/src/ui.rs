@@ -1648,13 +1648,31 @@ impl DeskflowApp {
                 self.save_config(ctx);
             }
             if ghost_button(ui, "Reset to Defaults").clicked() {
+                let keep_role = self.config.role;
+                let keep_screen_name = self.config.screen_name.clone();
+                let keep_bind_addr = self.config.bind_addr.clone();
+                let keep_server_addr = self.config.server_addr.clone();
+                let keep_port = self.config.port;
+                let keep_layout = self.config.layout.clone();
+
                 self.config = AppConfig::default();
+                self.config.role = keep_role;
+                self.config.screen_name = keep_screen_name;
+                self.config.bind_addr = keep_bind_addr;
+                self.config.server_addr = keep_server_addr;
+                self.config.port = keep_port;
+                self.config.layout = keep_layout;
                 self.port_text = self.config.port.to_string();
+
                 let _ = self.config.save_to(&self.active_config_path());
                 if !self.service_running() {
                     self.engine
                         .send_command(EngineCommand::SetMouseSpeed(self.config.client_mouse_speed));
                 }
+                self.save_toast = Some((
+                    "Defaults restored (role & connection kept)".to_string(),
+                    ctx.input(|i| i.time) + 2.5,
+                ));
             }
         });
     }

@@ -112,7 +112,7 @@ pub fn run_server(
     let _ = listener.set_nonblocking(true);
 
     crate::win_input::ensure_dpi_aware();
-    let bounds = virtual_screen_bounds();
+    let mut bounds = virtual_screen_bounds();
     let mut layout: ScreenLayout = config.layout.clone();
     layout.ensure_server(&config.screen_name, bounds.width, bounds.height);
 
@@ -151,6 +151,9 @@ pub fn run_server(
     let mut edge_cooldown_until = Instant::now();
     let mut current_desktop = input_desktop_name();
     let mut last_desktop_poll = Instant::now();
+    let mut pending_sent_count: u64 = 0;
+    let mut last_stats_flush = Instant::now();
+    let mut first_raw: Option<RawInputEvent> = None;
 
     while !stop_flag.load(Ordering::SeqCst) {
         // 1. Accept incoming client connections
@@ -486,10 +489,83 @@ pub fn run_server(
             }
         }
 
-        // 4. Process local Windows input hook events
-        while let Ok(ev) = raw_rx.try_recv() {
+        // 4. Process local Windows input hook events with mouse coalescing for silky 1000Hz smoothness
+        let mut batched_dx: i32 = 0;
+        let mut batched_dy: i32 = 0;
+        let flush_move = |active_remote: &mut Option<ActiveRemote>,
+                              capturing: &Arc<AtomicBool>,
+                              edge_cooldown_until: &mut Instant,
+                              pending_sent_count: &mut u64,
+                              dx: i32,
+                              dy: i32| {
+            if dx == 0 && dy == 0 {
+                return;
+            }
+            if let Some(remote) = active_remote.as_mut() {
+                if remote.entered_at.elapsed() < Duration::from_millis(65)
+                    && (dx.abs() > 350 || dy.abs() > 350)
+                {
+                    return;
+                }
+                let w = remote.width.max(1) as f32;
+                let h = remote.height.max(1) as f32;
+                let raw_nx = remote.norm_x + ((dx as f32 * mouse_speed) / w);
+                let raw_ny = remote.norm_y + ((dy as f32 * mouse_speed) / h);
+
+                let allow_return = remote.entered_at.elapsed() >= Duration::from_millis(80);
+                let returned = allow_return
+                    && match remote.exit_edge {
+                        Edge::Right => raw_nx < 0.0,
+                        Edge::Left => raw_nx > 1.0,
+                        Edge::Bottom => raw_ny < 0.0,
+                        Edge::Top => raw_ny > 1.0,
+                    };
+
+                if returned {
+                    let offset = config.edge_deadzone_px.clamp(2, 100);
+                    let return_x = match remote.exit_edge {
+                        Edge::Right => bounds.x + bounds.width - offset,
+                        Edge::Left => bounds.x + offset,
+                        _ => bounds.x + (raw_nx.clamp(0.02, 0.98) * bounds.width as f32) as i32,
+                    };
+                    let return_y = match remote.exit_edge {
+                        Edge::Bottom => bounds.y + bounds.height - offset,
+                        Edge::Top => bounds.y + offset,
+                        _ => bounds.y + (raw_ny.clamp(0.02, 0.98) * bounds.height as f32) as i32,
+                    };
+                    let cid = remote.client_id;
+                    let cname = remote.client_name.clone();
+                    *active_remote = None;
+                    capturing.store(false, Ordering::SeqCst);
+                    sync_capture_flag(false);
+                    set_cursor_pos(return_x, return_y);
+                    *edge_cooldown_until = Instant::now() + Duration::from_millis(120);
+                    if let Some(c) = clients.get(&cid) {
+                        c.send(&Message::ReleaseAllKeys);
+                        c.send(&Message::ScreenLeave);
+                    }
+                    set_active_screen(&state, &config.screen_name, &clients, None);
+                    log(&state, LogLevel::Info, format!("Left client '{}' -> server.", cname));
+                } else {
+                    remote.norm_x = raw_nx.clamp(0.0, 1.0);
+                    remote.norm_y = raw_ny.clamp(0.0, 1.0);
+                    if let Some(c) = clients.get(&remote.client_id) {
+                        if c.send(&Message::MouseMoveAbs {
+                            norm_x: remote.norm_x,
+                            norm_y: remote.norm_y,
+                        }) {
+                            *pending_sent_count += 1;
+                        }
+                    }
+                }
+            }
+        };
+
+        while let Some(ev) = first_raw.take().or_else(|| raw_rx.try_recv().ok()) {
             match ev {
                 RawInputEvent::EmergencyReturn => {
+                    batched_dx = 0;
+                    batched_dy = 0;
                     if let Some(remote) = active_remote.take() {
                         if let Some(c) = clients.get(&remote.client_id) {
                             c.send(&Message::ReleaseAllKeys);
@@ -507,6 +583,8 @@ pub fn run_server(
                     }
                 }
                 RawInputEvent::TogglePause => {
+                    batched_dx = 0;
+                    batched_dy = 0;
                     paused = !paused;
                     if paused {
                         if let Some(remote) = active_remote.take() {
@@ -538,8 +616,6 @@ pub fn run_server(
                         )
                     {
                         if active_remote.is_some() && config.sync_server_when_on_client {
-                            // User pressed Alt+Shift while controlling a client:
-                            // release held modifiers on the client first, then switch BOTH PCs to the exact same language.
                             if let Some(remote) = &active_remote {
                                 if let Some(c) = clients.get(&remote.client_id) {
                                     c.send(&Message::ReleaseAllKeys);
@@ -575,8 +651,6 @@ pub fn run_server(
                                 );
                             }
                         } else {
-                            // Wait briefly for Windows to finish applying Alt+Shift locally,
-                            // then read the resulting HKL and broadcast it to all clients.
                             pending_alt_shift_at = Some(Instant::now() + Duration::from_millis(65));
                         }
                     }
@@ -585,75 +659,12 @@ pub fn run_server(
                     if paused {
                         continue;
                     }
-                    let bounds = virtual_screen_bounds();
-                    if let Some(remote) = active_remote.as_mut() {
-                        // Drop stale queued warp spikes immediately after entering a client
-                        if dx == 0 && dy == 0 {
-                            continue;
-                        }
-                        if remote.entered_at.elapsed() < Duration::from_millis(65)
-                            && (dx.abs() > 350 || dy.abs() > 350)
-                        {
-                            continue;
-                        }
-
-                        // Update virtual cursor on client screen with configured speed multiplier
-                        let w = remote.width.max(1) as f32;
-                        let h = remote.height.max(1) as f32;
-                        let raw_nx = remote.norm_x + ((dx as f32 * mouse_speed) / w);
-                        let raw_ny = remote.norm_y + ((dy as f32 * mouse_speed) / h);
-
-                        // Check if cursor crossed back onto the Server (ignore during short entry grace window)
-                        let allow_return = remote.entered_at.elapsed() >= Duration::from_millis(80);
-                        let returned = allow_return
-                            && match remote.exit_edge {
-                                Edge::Right => raw_nx < 0.0,
-                                Edge::Left => raw_nx > 1.0,
-                                Edge::Bottom => raw_ny < 0.0,
-                                Edge::Top => raw_ny > 1.0,
-                            };
-
-                        if returned {
-                            let offset = config.edge_deadzone_px.clamp(2, 100);
-                            let return_x = match remote.exit_edge {
-                                Edge::Right => bounds.x + bounds.width - offset,
-                                Edge::Left => bounds.x + offset,
-                                _ => bounds.x + (raw_nx.clamp(0.02, 0.98) * bounds.width as f32) as i32,
-                            };
-                            let return_y = match remote.exit_edge {
-                                Edge::Bottom => bounds.y + bounds.height - offset,
-                                Edge::Top => bounds.y + offset,
-                                _ => bounds.y + (raw_ny.clamp(0.02, 0.98) * bounds.height as f32) as i32,
-                            };
-                            let cid = remote.client_id;
-                            let cname = remote.client_name.clone();
-                            active_remote = None;
-                            capturing.store(false, Ordering::SeqCst);
-                            sync_capture_flag(false);
-                            set_cursor_pos(return_x, return_y);
-                            edge_cooldown_until = Instant::now() + Duration::from_millis(120);
-                            if let Some(c) = clients.get(&cid) {
-                                c.send(&Message::ReleaseAllKeys);
-                                c.send(&Message::ScreenLeave);
-                            }
-                            set_active_screen(&state, &config.screen_name, &clients, None);
-                            log(&state, LogLevel::Info, format!("Left client '{}' -> server.", cname));
-                        } else {
-                            remote.norm_x = raw_nx.clamp(0.0, 1.0);
-                            remote.norm_y = raw_ny.clamp(0.0, 1.0);
-                            if let Some(c) = clients.get(&remote.client_id) {
-                                if c.send(&Message::MouseMoveAbs {
-                                    norm_x: remote.norm_x,
-                                    norm_y: remote.norm_y,
-                                }) {
-                                    if let Ok(mut s) = state.lock() {
-                                        s.packets_sent += 1;
-                                    }
-                                }
-                            }
-                        }
+                    if active_remote.is_some() {
+                        // Coalesce high-frequency hardware deltas into a single crisp frame
+                        batched_dx += dx;
+                        batched_dy += dy;
                     } else if !clients.is_empty() && Instant::now() >= edge_cooldown_until {
-                        // Detect if server cursor hit a screen edge
+                        // Refresh bounds lazily only if screen edge hit checks are active
                         let hit_edge = if x >= bounds.x + bounds.width - 3 {
                             Some(Edge::Right)
                         } else if x <= bounds.x + 2 {
@@ -667,7 +678,6 @@ pub fn run_server(
                         };
 
                         if let Some(edge) = hit_edge {
-                            // Always skip offline placeholder nodes so real connected clients receive control!
                             let matched_node = layout
                                 .neighbor_matching(&config.screen_name, edge, |n| {
                                     clients.values().any(|c| c.name == n.name)
@@ -684,8 +694,6 @@ pub fn run_server(
                                     let (entry_x, entry_y) =
                                         ScreenLayout::entry_coords(edge, norm_x, norm_y);
 
-                                    // Hide server cursor cleanly off the bottom-right corner
-                                    // while Raw Input delivers smooth unclamped deltas to the client.
                                     capturing.store(true, Ordering::SeqCst);
                                     sync_capture_flag(true);
                                     hide_cursor_to_corner();
@@ -707,6 +715,8 @@ pub fn run_server(
                                         height: client.height,
                                         entered_at: Instant::now(),
                                     });
+                                    batched_dx = 0;
+                                    batched_dy = 0;
                                     set_active_screen(&state, &target_name, &clients, Some(cid));
                                     log(
                                         &state,
@@ -719,23 +729,39 @@ pub fn run_server(
                     }
                 }
                 RawInputEvent::MouseButton { button, pressed } => {
+                    flush_move(
+                        &mut active_remote,
+                        &capturing,
+                        &mut edge_cooldown_until,
+                        &mut pending_sent_count,
+                        batched_dx,
+                        batched_dy,
+                    );
+                    batched_dx = 0;
+                    batched_dy = 0;
                     if let Some(remote) = &active_remote {
                         if let Some(c) = clients.get(&remote.client_id) {
                             if c.send(&Message::MouseButton { button, pressed }) {
-                                if let Ok(mut s) = state.lock() {
-                                    s.packets_sent += 1;
-                                }
+                                pending_sent_count += 1;
                             }
                         }
                     }
                 }
                 RawInputEvent::MouseWheel { dx, dy } => {
+                    flush_move(
+                        &mut active_remote,
+                        &capturing,
+                        &mut edge_cooldown_until,
+                        &mut pending_sent_count,
+                        batched_dx,
+                        batched_dy,
+                    );
+                    batched_dx = 0;
+                    batched_dy = 0;
                     if let Some(remote) = &active_remote {
                         if let Some(c) = clients.get(&remote.client_id) {
                             if c.send(&Message::MouseWheel { dx, dy }) {
-                                if let Ok(mut s) = state.lock() {
-                                    s.packets_sent += 1;
-                                }
+                                pending_sent_count += 1;
                             }
                         }
                     }
@@ -746,6 +772,16 @@ pub fn run_server(
                     extended,
                     pressed,
                 } => {
+                    flush_move(
+                        &mut active_remote,
+                        &capturing,
+                        &mut edge_cooldown_until,
+                        &mut pending_sent_count,
+                        batched_dx,
+                        batched_dy,
+                    );
+                    batched_dx = 0;
+                    batched_dy = 0;
                     if let Some(remote) = &active_remote {
                         if let Some(c) = clients.get(&remote.client_id) {
                             if c.send(&Message::KeyEvent {
@@ -754,14 +790,28 @@ pub fn run_server(
                                 extended,
                                 pressed,
                             }) {
-                                if let Ok(mut s) = state.lock() {
-                                    s.packets_sent += 1;
-                                }
+                                pending_sent_count += 1;
                             }
                         }
                     }
                 }
             }
+        }
+        flush_move(
+            &mut active_remote,
+            &capturing,
+            &mut edge_cooldown_until,
+            &mut pending_sent_count,
+            batched_dx,
+            batched_dy,
+        );
+
+        if pending_sent_count > 0 && last_stats_flush.elapsed() >= Duration::from_millis(50) {
+            if let Ok(mut s) = state.lock() {
+                s.packets_sent += pending_sent_count;
+            }
+            pending_sent_count = 0;
+            last_stats_flush = Instant::now();
         }
 
         // 5. Deferred Alt+Shift read & broadcast (gives Windows ~65ms to finish toggling HKL)
@@ -875,6 +925,7 @@ pub fn run_server(
                     capturing.store(true, Ordering::SeqCst);
                     sync_capture_flag(true);
                 }
+                bounds = virtual_screen_bounds();
                 log(
                     &state,
                     LogLevel::Info,
@@ -889,7 +940,10 @@ pub fn run_server(
             set_park_point(cx, cy);
         }
 
-        thread::sleep(Duration::from_millis(3));
+        // Event-driven wait: wakes in <0.1ms on any Raw Input mouse/keyboard event (no 15.6ms sleep lag!)
+        if let Ok(ev) = raw_rx.recv_timeout(Duration::from_millis(4)) {
+            first_raw = Some(ev);
+        }
     }
 
     // Clean shutdown: release held keys on clients without hiding their cursors!
