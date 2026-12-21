@@ -7,11 +7,12 @@ use deskflow_rs_core::{
     LogLevel, RunState,
 };
 use deskflow_rs_protocol::{AppConfig, AppRole, LanguageSyncMode, ScreenLayout};
-use egui::{CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, TextEdit, Ui, Vec2};
+use egui::{CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, Ui, Vec2};
 
 use crate::theme::{
     card, card_accent, compact_badge, draw_logo, draw_nav_icon, ghost_button, metric_card,
-    primary_button, secondary_button, status_pill, styled_slider, toggle_switch, Palette,
+    primary_button, secondary_button, status_pill, styled_input, styled_input_with_hint,
+    styled_slider, toggle_switch, Palette,
 };
 use crate::topology_ui::draw_topology_canvas;
 use crate::tray::{TrayEvent, TrayHandle};
@@ -888,31 +889,61 @@ impl DeskflowApp {
             });
 
             if self.config.role == AppRole::Server && !self.local_ips.is_empty() {
-                ui.add_space(12.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new("This Server IP:")
-                            .size(12.0)
-                            .strong()
-                            .color(Palette::TEXT_SECONDARY),
-                    );
-                    for ip in &self.local_ips {
-                        let endpoint = format!("{}:{}", ip, self.config.port);
-                        compact_badge(ui, &endpoint, Palette::CYAN);
-                    }
-                    if let Some(primary_ip) = self.local_ips.first().cloned() {
-                        if ghost_button(ui, "Copy IP").clicked() {
-                            ui.ctx().copy_text(primary_ip.clone());
-                            self.save_toast = Some((
-                                format!("Copied {}", primary_ip),
-                                ui.ctx().input(|i| i.time) + 2.2,
-                            ));
-                        }
-                    }
-                    if ghost_button(ui, "Refresh").clicked() {
-                        self.local_ips = deskflow_rs_core::get_local_lan_ips();
-                    }
-                });
+                ui.add_space(14.0);
+                Frame::new()
+                    .fill(Palette::BG_INPUT)
+                    .corner_radius(CornerRadius::same(10))
+                    .stroke(Stroke::new(1.0, Palette::BORDER_SOFT))
+                    .inner_margin(Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Server LAN IP:")
+                                    .size(12.0)
+                                    .strong()
+                                    .color(Palette::TEXT_SECONDARY),
+                            );
+                            ui.add_space(4.0);
+                            for ip in &self.local_ips {
+                                let endpoint = format!("{}:{}", ip, self.config.port);
+                                Frame::new()
+                                    .fill(Palette::CYAN_DIM)
+                                    .corner_radius(CornerRadius::same(7))
+                                    .stroke(Stroke::new(
+                                        1.0,
+                                        egui::Color32::from_rgba_unmultiplied(56, 224, 248, 100),
+                                    ))
+                                    .inner_margin(Margin::symmetric(10, 5))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(endpoint)
+                                                .size(12.0)
+                                                .strong()
+                                                .monospace()
+                                                .color(Palette::CYAN),
+                                        );
+                                    });
+                            }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ghost_button(ui, "Refresh").clicked() {
+                                        self.local_ips = deskflow_rs_core::get_local_lan_ips();
+                                    }
+                                    if let Some(primary_ip) = self.local_ips.first().cloned() {
+                                        if ghost_button(ui, "Copy IP").clicked() {
+                                            ui.ctx().copy_text(primary_ip.clone());
+                                            self.save_toast = Some((
+                                                format!("Copied {}", primary_ip),
+                                                ui.ctx().input(|i| i.time) + 2.2,
+                                            ));
+                                        }
+                                    }
+                                },
+                            );
+                        });
+                    });
             }
         });
 
@@ -1692,12 +1723,7 @@ impl DeskflowApp {
                     }
                 }
                 ui.add_space(8.0);
-                ui.add(
-                    TextEdit::singleline(&mut self.log_search)
-                        .hint_text("Filter logs...")
-                        .margin(Margin::symmetric(10, 6))
-                        .desired_width(190.0),
-                );
+                styled_input_with_hint(ui, &mut self.log_search, 210.0, "Filter logs...", 12.5, 6);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ghost_button(ui, "Clear").clicked() {
                         self.engine.clear_logs();
@@ -1778,14 +1804,7 @@ impl DeskflowApp {
 }
 
 fn centered_input(ui: &mut Ui, text: &mut String, width: f32) {
-    // Symmetric vertical margin without a forced min_size keeps single-line text vertically centered.
-    ui.add(
-        TextEdit::singleline(text)
-            .desired_width(width)
-            .margin(Margin::symmetric(12, 10))
-            .vertical_align(egui::Align::Center)
-            .font(egui::FontId::proportional(13.5)),
-    );
+    let _ = styled_input(ui, text, width);
 }
 
 fn setting_toggle_row(ui: &mut Ui, title: &str, desc: &str, value: &mut bool) {

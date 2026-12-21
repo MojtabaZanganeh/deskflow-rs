@@ -258,6 +258,7 @@ fn run_client_session(
     let mut last_lang_poll = Instant::now();
     let mut last_clip_poll = Instant::now();
     let mut last_clip_seq = clipboard::sequence_number();
+    let mut last_clip_text = String::new();
     let mut clip_msg_seq: u64 = 1;
     let mut current_desktop = input_desktop_name();
     let mut last_desktop_poll = Instant::now();
@@ -427,7 +428,8 @@ fn run_client_session(
                     }
                 }
                 Message::ClipboardText { text, .. } if config.clipboard_sync => {
-                    if clipboard::write_text(&text) {
+                    if text != last_clip_text && clipboard::write_text(&text) {
+                        last_clip_text = text;
                         last_clip_seq = clipboard::sequence_number();
                         if let Ok(mut s) = state.lock() {
                             s.clipboard_syncs += 1;
@@ -507,14 +509,15 @@ fn run_client_session(
             }
         }
 
-        // 5. Poll client clipboard changes
+        // 5. Poll client clipboard changes (works on active Default desktop even in Service Mode)
         if config.clipboard_sync && last_clip_poll.elapsed() >= Duration::from_millis(300) {
             last_clip_poll = Instant::now();
             let seq = clipboard::sequence_number();
             if seq != last_clip_seq {
-                last_clip_seq = seq;
                 if let Some(text) = clipboard::read_text() {
-                    if !text.is_empty() {
+                    last_clip_seq = seq;
+                    if !text.is_empty() && text != last_clip_text {
+                        last_clip_text = text.clone();
                         send_msg(&Message::ClipboardText {
                             text,
                             seq: clip_msg_seq,

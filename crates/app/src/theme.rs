@@ -52,22 +52,22 @@ pub fn apply_theme(ctx: &egui::Context) {
     visuals.widgets.noninteractive.bg_fill = Palette::BG_CARD;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, Palette::BORDER_SOFT);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, Palette::TEXT_SECONDARY);
-    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(8);
+    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(10);
 
     visuals.widgets.inactive.bg_fill = Palette::BG_CARD_ALT;
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, Palette::BORDER);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, Palette::TEXT_PRIMARY);
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(10);
 
     visuals.widgets.hovered.bg_fill = Color32::from_rgb(31, 43, 68);
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, Palette::CYAN);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.2, Palette::CYAN);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.5, Palette::TEXT_PRIMARY);
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(10);
 
     visuals.widgets.active.bg_fill = Color32::from_rgb(26, 62, 86);
     visuals.widgets.active.bg_stroke = Stroke::new(1.5, Palette::CYAN);
     visuals.widgets.active.fg_stroke = Stroke::new(1.5, Color32::WHITE);
-    visuals.widgets.active.corner_radius = CornerRadius::same(8);
+    visuals.widgets.active.corner_radius = CornerRadius::same(10);
 
     style.visuals = visuals;
     style.spacing.item_spacing = Vec2::new(10.0, 8.0);
@@ -170,6 +170,60 @@ pub fn draw_nav_icon(ui: &mut Ui, kind: u8, color: Color32) {
             }
         }
     }
+}
+
+/// Sleek Obsidian Aurora rounded single-line input box with cyan focus/hover border.
+pub fn styled_input(ui: &mut Ui, text: &mut String, width: f32) -> Response {
+    styled_input_with_hint(ui, text, width, "", 13.5, 9)
+}
+
+/// Sleek Obsidian Aurora rounded single-line input box with placeholder hint text.
+pub fn styled_input_with_hint(
+    ui: &mut Ui,
+    text: &mut String,
+    width: f32,
+    hint: &str,
+    font_size: f32,
+    vpad: i8,
+) -> Response {
+    let inner = Frame::new()
+        .fill(Palette::BG_INPUT)
+        .corner_radius(CornerRadius::same(10))
+        .stroke(Stroke::new(1.0, Palette::BORDER))
+        .inner_margin(Margin::symmetric(12, vpad))
+        .show(ui, |ui| {
+            let mut edit = egui::TextEdit::singleline(text)
+                .frame(false)
+                .desired_width((width - 24.0).max(40.0))
+                .font(FontId::proportional(font_size))
+                .text_color(Palette::TEXT_PRIMARY);
+            if !hint.is_empty() {
+                edit = edit.hint_text(
+                    RichText::new(hint)
+                        .size(font_size)
+                        .color(Palette::TEXT_MUTED),
+                );
+            }
+            ui.add(edit)
+        });
+
+    let resp = inner.inner;
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            inner.response.rect,
+            CornerRadius::same(10),
+            Stroke::new(1.5, Palette::CYAN),
+            StrokeKind::Inside,
+        );
+    } else if resp.hovered() || inner.response.hovered() {
+        ui.painter().rect_stroke(
+            inner.response.rect,
+            CornerRadius::same(10),
+            Stroke::new(1.1, Color32::from_rgba_unmultiplied(56, 224, 248, 130)),
+            StrokeKind::Inside,
+        );
+    }
+    resp
 }
 
 /// Sleek dark-theme subtle button matching Obsidian Aurora cards (replaces raw `ui.button`).

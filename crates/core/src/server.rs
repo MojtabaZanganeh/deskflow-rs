@@ -146,6 +146,7 @@ pub fn run_server(
     let mut last_keepalive = Instant::now();
     let mut last_clip_poll = Instant::now();
     let mut last_clip_seq = clipboard::sequence_number();
+    let mut last_clip_text = String::new();
     let mut clip_msg_seq: u64 = 1;
     let mut edge_cooldown_until = Instant::now();
     let mut current_desktop = input_desktop_name();
@@ -437,10 +438,15 @@ pub fn run_server(
                             );
                         }
                         Message::ClipboardText { text, .. } if config.clipboard_sync => {
-                            if clipboard::write_text(&text) {
+                            if text != last_clip_text && clipboard::write_text(&text) {
+                                last_clip_text = text.clone();
                                 last_clip_seq = clipboard::sequence_number();
                                 if let Ok(mut s) = state.lock() {
                                     s.clipboard_syncs += 1;
+                                    s.push_log(
+                                        LogLevel::Info,
+                                        format!("Clipboard synced from client ({} chars)", text.chars().count()),
+                                    );
                                 }
                                 let relay = Message::ClipboardText {
                                     text,
@@ -822,14 +828,15 @@ pub fn run_server(
             }
         }
 
-        // 7. Poll server clipboard changes
+        // 7. Poll server clipboard changes (works on active Default desktop even in Service Mode)
         if config.clipboard_sync && last_clip_poll.elapsed() >= Duration::from_millis(300) {
             last_clip_poll = Instant::now();
             let seq = clipboard::sequence_number();
             if seq != last_clip_seq {
-                last_clip_seq = seq;
                 if let Some(text) = clipboard::read_text() {
-                    if !text.is_empty() && !clients.is_empty() {
+                    last_clip_seq = seq;
+                    if !text.is_empty() && text != last_clip_text && !clients.is_empty() {
+                        last_clip_text = text.clone();
                         let msg = Message::ClipboardText {
                             text,
                             seq: clip_msg_seq,
