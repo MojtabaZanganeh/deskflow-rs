@@ -824,15 +824,7 @@ mod platform {
 
     use super::{HookHandle, HookMode, RawInputEvent, ScreenBounds};
 
-    /// Enables physical-pixel DPI awareness so `GetSystemMetrics`, `GetCursorPos`,
-    /// `SetCursorPos`, and `WH_MOUSE_LL` (`MSLLHOOKSTRUCT.pt`) all share exact physical coordinates
-    /// even when Windows display scaling is set to 125% / 150% / 175%.
-    pub fn ensure_dpi_aware() {
-        unsafe {
-            SetProcessDPIAware();
-        }
-    }
-
+    pub fn ensure_dpi_aware() {}
     pub fn primary_screen_bounds() -> ScreenBounds {
         ScreenBounds::default()
     }
