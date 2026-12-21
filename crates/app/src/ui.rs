@@ -6,8 +6,8 @@ use deskflow_rs_protocol::{AppConfig, AppRole, LanguageSyncMode, ScreenLayout};
 use egui::{CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, TextEdit, Ui, Vec2};
 
 use crate::theme::{
-    card, card_accent, compact_badge, draw_logo, draw_nav_icon, keycap, metric_card,
-    primary_button, secondary_button, status_pill, toggle_switch, Palette,
+    card, card_accent, compact_badge, draw_logo, draw_nav_icon, metric_card, primary_button,
+    secondary_button, status_pill, toggle_switch, Palette,
 };
 use crate::topology_ui::draw_topology_canvas;
 use crate::tray::{TrayEvent, TrayHandle};
@@ -1133,61 +1133,63 @@ impl DeskflowApp {
                 &mut self.config.clipboard_sync,
             );
 
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
+            ui.add_space(10.0);
+            ui.vertical(|ui| {
                 ui.label(
-                    RichText::new("Reconnect interval (ms):")
-                        .size(12.5)
+                    RichText::new("Client mouse speed")
+                        .size(13.0)
+                        .strong()
+                        .color(Palette::TEXT_PRIMARY),
+                );
+                ui.label(
+                    RichText::new("Controls cursor sensitivity while moving the mouse on the client screen (updates live).")
+                        .size(11.5)
                         .color(Palette::TEXT_SECONDARY),
                 );
+                ui.add_space(4.0);
+                let resp = ui.add(
+                    egui::Slider::new(&mut self.config.client_mouse_speed, 0.25..=3.0)
+                        .step_by(0.05)
+                        .suffix("x"),
+                );
+                if resp.changed() {
+                    self.engine
+                        .send_command(EngineCommand::SetMouseSpeed(self.config.client_mouse_speed));
+                }
+            });
+
+            ui.add_space(12.0);
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new("Return cursor distance from edge")
+                        .size(13.0)
+                        .strong()
+                        .color(Palette::TEXT_PRIMARY),
+                );
+                ui.label(
+                    RichText::new("When moving the mouse back from the client, places it this many pixels inside the server screen so it won't bounce right back.")
+                        .size(11.5)
+                        .color(Palette::TEXT_SECONDARY),
+                );
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Slider::new(&mut self.config.edge_deadzone_px, 4..=80).suffix(" px"),
+                );
+            });
+
+            ui.add_space(12.0);
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new("Reconnect interval")
+                        .size(13.0)
+                        .strong()
+                        .color(Palette::TEXT_PRIMARY),
+                );
+                ui.add_space(4.0);
                 ui.add(
                     egui::Slider::new(&mut self.config.reconnect_interval_ms, 500..=10000)
-                        .step_by(250.0),
-                );
-            });
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Edge return deadzone (px):")
-                        .size(12.5)
-                        .color(Palette::TEXT_SECONDARY),
-                );
-                ui.add(egui::Slider::new(&mut self.config.edge_deadzone_px, 2..=40));
-            });
-        });
-
-        ui.add_space(14.0);
-
-        card(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(
-                RichText::new("Safety & Control Hotkeys")
-                    .size(14.5)
-                    .strong()
-                    .color(Palette::TEXT_PRIMARY),
-            );
-            ui.add_space(10.0);
-
-            ui.horizontal(|ui| {
-                keycap(ui, "Ctrl", Palette::AMBER);
-                ui.label("+");
-                keycap(ui, "Alt", Palette::AMBER);
-                ui.label("+");
-                keycap(ui, "Esc", Palette::ROSE);
-                ui.add_space(10.0);
-                ui.label(
-                    RichText::new("Emergency return to Server & release all stuck keys")
-                        .size(12.5)
-                        .color(Palette::TEXT_SECONDARY),
-                );
-            });
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                keycap(ui, "Scroll", Palette::VIOLET);
-                ui.add_space(10.0);
-                ui.label(
-                    RichText::new("Pause or resume cursor crossing to client screens")
-                        .size(12.5)
-                        .color(Palette::TEXT_SECONDARY),
+                        .step_by(250.0)
+                        .suffix(" ms"),
                 );
             });
         });
@@ -1202,6 +1204,8 @@ impl DeskflowApp {
             if ui.button("Reset to Defaults").clicked() {
                 self.config = AppConfig::default();
                 self.port_text = self.config.port.to_string();
+                self.engine
+                    .send_command(EngineCommand::SetMouseSpeed(self.config.client_mouse_speed));
             }
         });
     }

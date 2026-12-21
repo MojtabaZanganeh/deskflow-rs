@@ -68,6 +68,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_mouse_speed() -> f32 {
+    1.0
+}
+
 /// Persistent user configuration for Deskflow RS.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -102,6 +106,9 @@ pub struct AppConfig {
     /// Clicking the window close (X) button hides to System Tray instead of quitting.
     #[serde(default = "default_true")]
     pub minimize_to_tray: bool,
+    /// Mouse cursor speed multiplier applied when controlling a client screen (`0.25..=3.0`).
+    #[serde(default = "default_mouse_speed")]
+    pub client_mouse_speed: f32,
     /// Screen layout graph used by the Server for edge switching and the topology canvas.
     pub layout: ScreenLayout,
 }
@@ -121,7 +128,7 @@ impl Default for AppConfig {
             auto_reconnect: true,
             reconnect_interval_ms: 2000,
             clipboard_sync: true,
-            edge_deadzone_px: 8,
+            edge_deadzone_px: 12,
             edge_switch_delay_ms: 0,
             language_sync_mode: LanguageSyncMode::Bidirectional,
             detect_alt_shift_chord: true,
@@ -132,6 +139,7 @@ impl Default for AppConfig {
             auto_start_engine: true,
             start_minimized: false,
             minimize_to_tray: true,
+            client_mouse_speed: 1.0,
             layout: ScreenLayout::default_pair(&host, "CLIENT-PC"),
         }
     }

@@ -181,4 +181,5 @@ pub enum EngineCommand {
     UpdateLayout(ScreenLayout),
     ReturnToServer,
     TogglePause,
+    SetMouseSpeed(f32),
 }

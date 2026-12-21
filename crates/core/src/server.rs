@@ -132,6 +132,7 @@ pub fn run_server(
     let mut clients: HashMap<u64, ConnectedClient> = HashMap::new();
     let mut active_remote: Option<ActiveRemote> = None;
     let mut paused = false;
+    let mut mouse_speed = config.client_mouse_speed.clamp(0.25, 3.0);
 
     let mut lang_guard = LanguageGuard::new(get_active_lang_id());
     let mut pending_alt_shift_at: Option<Instant> = None;
@@ -202,6 +203,9 @@ pub fn run_server(
                         set_active_screen(&state, &config.screen_name, &clients, None);
                         log(&state, LogLevel::Info, "Returned control to server.");
                     }
+                }
+                EngineCommand::SetMouseSpeed(speed) => {
+                    mouse_speed = speed.clamp(0.25, 3.0);
                 }
                 EngineCommand::TogglePause => {
                     paused = !paused;
@@ -579,11 +583,11 @@ pub fn run_server(
                             continue;
                         }
 
-                        // Update virtual cursor on client screen
+                        // Update virtual cursor on client screen with configured speed multiplier
                         let w = remote.width.max(1) as f32;
                         let h = remote.height.max(1) as f32;
-                        let raw_nx = remote.norm_x + (dx as f32 / w);
-                        let raw_ny = remote.norm_y + (dy as f32 / h);
+                        let raw_nx = remote.norm_x + ((dx as f32 * mouse_speed) / w);
+                        let raw_ny = remote.norm_y + ((dy as f32 * mouse_speed) / h);
 
                         // Check if cursor crossed back onto the Server (ignore during short entry grace window)
                         let allow_return = remote.entered_at.elapsed() >= Duration::from_millis(80);
@@ -596,14 +600,15 @@ pub fn run_server(
                             };
 
                         if returned {
+                            let offset = config.edge_deadzone_px.clamp(2, 100);
                             let return_x = match remote.exit_edge {
-                                Edge::Right => bounds.x + bounds.width - config.edge_deadzone_px - 6,
-                                Edge::Left => bounds.x + config.edge_deadzone_px + 6,
+                                Edge::Right => bounds.x + bounds.width - offset,
+                                Edge::Left => bounds.x + offset,
                                 _ => bounds.x + (raw_nx.clamp(0.02, 0.98) * bounds.width as f32) as i32,
                             };
                             let return_y = match remote.exit_edge {
-                                Edge::Bottom => bounds.y + bounds.height - config.edge_deadzone_px - 6,
-                                Edge::Top => bounds.y + config.edge_deadzone_px + 6,
+                                Edge::Bottom => bounds.y + bounds.height - offset,
+                                Edge::Top => bounds.y + offset,
                                 _ => bounds.y + (raw_ny.clamp(0.02, 0.98) * bounds.height as f32) as i32,
                             };
                             let cid = remote.client_id;
