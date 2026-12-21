@@ -226,6 +226,11 @@ impl DeskflowApp {
 
     fn toggle_engine(&mut self) {
         self.restarting_until = None;
+        if self.service_status == ServiceStatus::Running {
+            let _ = service_ctl::stop_service();
+            self.service_status = service_ctl::query_service_status();
+            return;
+        }
         if self.engine.is_running() {
             self.engine.stop();
         } else {
@@ -235,6 +240,13 @@ impl DeskflowApp {
 
     fn restart_engine(&mut self, ctx: &egui::Context) {
         let now = ctx.input(|i| i.time);
+        if self.service_status == ServiceStatus::Running {
+            let _ = self.config.save_to(&AppConfig::shared_path());
+            let _ = service_ctl::restart_service();
+            self.service_status = service_ctl::query_service_status();
+            self.save_toast = Some(("Service restarted".to_string(), now + 2.5));
+            return;
+        }
         self.engine.stop();
         self.restarting_until = Some(now + 0.7);
         self.save_toast = Some(("Restarting...".to_string(), now + 1.5));
@@ -247,6 +259,9 @@ impl DeskflowApp {
             }
         }
         let _ = self.config.save_to(&self.active_config_path());
+        if self.service_status == ServiceStatus::Running {
+            return;
+        }
         self.engine.start(self.config.clone());
     }
 }
@@ -422,6 +437,8 @@ impl DeskflowApp {
         // Live status mini-card
         let (state_label, state_color, is_pulsing) = if self.restarting_until.is_some() {
             ("Restarting", Palette::AMBER, true)
+        } else if self.service_status == ServiceStatus::Running {
+            ("Service Active", Palette::EMERALD, true)
         } else if snap.is_paused && snap.run_state.is_active() {
             ("Paused", Palette::AMBER, false)
         } else {
@@ -599,9 +616,22 @@ impl DeskflowApp {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let running = self.engine.is_running();
                 let restarting = self.restarting_until.is_some();
+                let svc_running = self.service_status == ServiceStatus::Running;
 
                 if restarting {
                     status_pill(ui, "RESTARTING", Palette::AMBER, _pulse_phase);
+                } else if svc_running {
+                    if secondary_button(ui, "Stop Service", Palette::ROSE, Vec2::new(112.0, 38.0))
+                        .clicked()
+                    {
+                        self.toggle_engine();
+                    }
+                    if secondary_button(ui, "Restart Service", Palette::CYAN, Vec2::new(124.0, 38.0))
+                        .clicked()
+                    {
+                        self.restart_engine(ui.ctx());
+                    }
+                    status_pill(ui, "SERVICE ACTIVE", Palette::EMERALD, _pulse_phase);
                 } else {
                     let (btn_label, btn_color) = if running {
                         (
@@ -666,6 +696,24 @@ impl DeskflowApp {
     }
 
     fn render_overview(&mut self, ui: &mut Ui, snap: &EngineSnapshot, pulse_phase: f32) {
+        if self.service_status == ServiceStatus::Running {
+            card_accent(ui, Palette::EMERALD, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    status_pill(ui, "PRE-LOGIN SERVICE", Palette::EMERALD, pulse_phase);
+                    ui.label(
+                        RichText::new(format!(
+                            "Background service is running on port {} (active on Login Screen, Lock Screen & UAC).",
+                            self.config.port
+                        ))
+                        .size(12.5)
+                        .color(Palette::TEXT_PRIMARY),
+                    );
+                });
+            });
+            ui.add_space(12.0);
+        }
+
         // Error banner if present
         if let Some(err) = &snap.error_message {
             card_accent(ui, Palette::ROSE, |ui| {

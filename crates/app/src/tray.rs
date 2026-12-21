@@ -274,7 +274,21 @@ mod platform {
 
                 let hinstance = GetModuleHandleW(ptr::null());
                 let class_name = to_wide("DeskflowRSTrayWindowClass");
-                let hicon = create_brand_hicon();
+                // Prefer the embedded multi-size Windows icon resource (compiled in via build.rs);
+                // fall back to procedural rendering if missing.
+                let loaded_icon = windows_sys::Win32::UI::WindowsAndMessaging::LoadImageW(
+                    hinstance,
+                    1 as *const u16,
+                    windows_sys::Win32::UI::WindowsAndMessaging::IMAGE_ICON,
+                    0,
+                    0,
+                    windows_sys::Win32::UI::WindowsAndMessaging::LR_DEFAULTSIZE,
+                ) as HICON;
+                let hicon = if !loaded_icon.is_null() {
+                    loaded_icon
+                } else {
+                    create_brand_hicon()
+                };
 
                 let wc = WNDCLASSW {
                     style: 0,
@@ -441,7 +455,18 @@ mod platform {
             CMD_TOGGLE => emit(TrayEvent::ToggleEngine),
             CMD_LANG => emit(TrayEvent::CycleLanguage),
             CMD_QUIT => {
+                // Remove tray icon immediately and guarantee clean exit even when the main
+                // window is hidden in the tray (where winit/eframe may pause update() ticks).
+                TRAY_NID.with(|cell| {
+                    if let Some(nid) = cell.borrow().as_ref() {
+                        Shell_NotifyIconW(NIM_DELETE, nid);
+                    }
+                });
                 emit(TrayEvent::Quit);
+                std::thread::spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(220));
+                    std::process::exit(0);
+                });
             }
             _ => {}
         }

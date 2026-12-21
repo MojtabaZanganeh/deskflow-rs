@@ -23,6 +23,7 @@ SolidCompression=yes
 WizardStyle=modern
 CloseApplications=yes
 RestartApplications=yes
+SetupIconFile=..\assets\deskflow-rs.ico
 UninstallDisplayIcon={app}\deskflow-rs.exe
 
 [Languages]

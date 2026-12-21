@@ -93,13 +93,18 @@ pub fn run_server(
     let listener = match TcpListener::bind(&bind_target) {
         Ok(l) => l,
         Err(err) => {
+            let friendly = if err.raw_os_error() == Some(10048) {
+                format!(
+                    "Port {} is already in use (DeskflowRSService or another instance is already listening).",
+                    config.port
+                )
+            } else {
+                format!("Failed to bind {}: {}", bind_target, err)
+            };
             if let Ok(mut s) = state.lock() {
                 s.run_state = RunState::Error;
-                s.error_message = Some(format!("Failed to bind {}: {}", bind_target, err));
-                s.push_log(
-                    LogLevel::Error,
-                    format!("Server bind failed on {}: {}", bind_target, err),
-                );
+                s.error_message = Some(friendly.clone());
+                s.push_log(LogLevel::Error, friendly);
             }
             return;
         }
