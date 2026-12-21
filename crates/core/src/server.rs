@@ -863,7 +863,7 @@ pub fn run_server(
         }
 
         // 9. Seamlessly re-attach hooks when Windows switches desktop (Winlogon <-> Default / UAC)
-        if last_desktop_poll.elapsed() >= Duration::from_millis(350) {
+        if last_desktop_poll.elapsed() >= Duration::from_millis(100) {
             last_desktop_poll = Instant::now();
             let active_desk = input_desktop_name();
             if !active_desk.is_empty() && active_desk != current_desktop {

@@ -18,10 +18,8 @@ use crate::language::{
     layout_short_code, next_language_id, LanguageGuard,
 };
 use crate::win_input::{
-    attach_input_desktop, hide_cursor_to_corner, inject_key, inject_mouse_abs, inject_mouse_button,
-    inject_mouse_rel, inject_mouse_wheel, input_desktop_name, release_all_keys,
-    restore_cursor_to_center, start_hooks, virtual_screen_bounds, HookHandle, HookMode,
-    RawInputEvent,
+    input_desktop_name, release_all_keys, restore_cursor_to_center, start_hooks,
+    virtual_screen_bounds, HookHandle, HookMode, InjectAction, InputInjector, RawInputEvent,
 };
 
 pub fn run_client(
@@ -264,10 +262,27 @@ fn run_client_session(
     let mut last_clip_seq = clipboard::sequence_number();
     let mut last_clip_text = String::new();
     let mut clip_msg_seq: u64 = 1;
-    let mut current_desktop = input_desktop_name();
+    let (mut injector, initial_attach) = InputInjector::new();
+    let mut current_desktop = initial_attach.desktop_name.clone();
+    let mut last_attach_warn_desk = String::new();
+    if let Ok(mut s) = state.lock() {
+        if initial_attach.attached && !initial_attach.desktop_name.is_empty() {
+            s.push_log(
+                LogLevel::Info,
+                format!("Input injector attached to desktop '{}'", initial_attach.desktop_name),
+            );
+        } else if !initial_attach.attached {
+            s.push_log(
+                LogLevel::Warn,
+                format!(
+                    "Input injector could not attach to desktop '{}' (error {})",
+                    initial_attach.desktop_name, initial_attach.win32_error
+                ),
+            );
+        }
+    }
     let mut last_desktop_poll = Instant::now();
     let mut is_entered = false;
-    attach_input_desktop();
 
     while !stop_flag.load(Ordering::SeqCst) && net_alive.load(Ordering::SeqCst) {
         // 1. Handle GUI commands
@@ -328,7 +343,11 @@ fn run_client_session(
                     active_lang,
                 } => {
                     is_entered = true;
-                    inject_mouse_abs(norm_x, norm_y);
+                    if let Some(res) = injector.send(InjectAction::MouseAbs { norm_x, norm_y }) {
+                        if res.attached && !res.desktop_name.is_empty() {
+                            current_desktop = res.desktop_name;
+                        }
+                    }
                     if let Ok(mut s) = state.lock() {
                         s.active_screen = config.screen_name.clone();
                         if let Some(p) = s.peers.first_mut() {
@@ -347,11 +366,11 @@ fn run_client_session(
                     }
                 }
                 Message::ScreenLeave => {
-                    release_all_keys();
+                    injector.send(InjectAction::ReleaseAllKeys);
                     // Only hide the client cursor when returning control after a real ScreenEnter
                     if is_entered {
                         is_entered = false;
-                        hide_cursor_to_corner();
+                        injector.send(InjectAction::HideCursorCorner);
                     }
                     if let Ok(mut s) = state.lock() {
                         s.active_screen = server_name.clone();
@@ -361,16 +380,48 @@ fn run_client_session(
                     }
                 }
                 Message::MouseMoveAbs { norm_x, norm_y } => {
-                    inject_mouse_abs(norm_x, norm_y);
+                    if let Some(res) = injector.send(InjectAction::MouseAbs { norm_x, norm_y }) {
+                        if res.attached && !res.desktop_name.is_empty() && res.desktop_name != current_desktop {
+                            current_desktop = res.desktop_name.clone();
+                            hooks.stop();
+                            let cap_dummy = Arc::new(AtomicBool::new(false));
+                            *hooks = start_hooks(HookMode::ClientPassive, raw_tx.clone(), cap_dummy);
+                            if res.desktop_name.eq_ignore_ascii_case("Winlogon") && is_entered {
+                                injector.send(InjectAction::RestoreCursorCenter);
+                            }
+                            if let Ok(mut s) = state.lock() {
+                                s.push_log(
+                                    LogLevel::Info,
+                                    format!("Switched input desktop -> '{}'", res.desktop_name),
+                                );
+                            }
+                        }
+                    }
                 }
                 Message::MouseMoveRel { dx, dy } => {
-                    inject_mouse_rel(dx, dy);
+                    if let Some(res) = injector.send(InjectAction::MouseRel { dx, dy }) {
+                        if res.attached && !res.desktop_name.is_empty() && res.desktop_name != current_desktop {
+                            current_desktop = res.desktop_name.clone();
+                            hooks.stop();
+                            let cap_dummy = Arc::new(AtomicBool::new(false));
+                            *hooks = start_hooks(HookMode::ClientPassive, raw_tx.clone(), cap_dummy);
+                            if res.desktop_name.eq_ignore_ascii_case("Winlogon") && is_entered {
+                                injector.send(InjectAction::RestoreCursorCenter);
+                            }
+                            if let Ok(mut s) = state.lock() {
+                                s.push_log(
+                                    LogLevel::Info,
+                                    format!("Switched input desktop -> '{}'", res.desktop_name),
+                                );
+                            }
+                        }
+                    }
                 }
                 Message::MouseButton { button, pressed } => {
-                    inject_mouse_button(button, pressed);
+                    injector.send(InjectAction::MouseButton { button, pressed });
                 }
                 Message::MouseWheel { dx, dy } => {
-                    inject_mouse_wheel(dx, dy);
+                    injector.send(InjectAction::MouseWheel { dx, dy });
                 }
                 Message::KeyEvent {
                     vk,
@@ -378,10 +429,28 @@ fn run_client_session(
                     extended,
                     pressed,
                 } => {
-                    inject_key(vk, scan, extended, pressed);
+                    if let Some(res) = injector.send(InjectAction::Key {
+                        vk,
+                        scan,
+                        extended,
+                        pressed,
+                    }) {
+                        if res.attached && !res.desktop_name.is_empty() && res.desktop_name != current_desktop {
+                            current_desktop = res.desktop_name.clone();
+                            hooks.stop();
+                            let cap_dummy = Arc::new(AtomicBool::new(false));
+                            *hooks = start_hooks(HookMode::ClientPassive, raw_tx.clone(), cap_dummy);
+                            if let Ok(mut s) = state.lock() {
+                                s.push_log(
+                                    LogLevel::Info,
+                                    format!("Switched input desktop -> '{}'", res.desktop_name),
+                                );
+                            }
+                        }
+                    }
                 }
                 Message::ReleaseAllKeys => {
-                    release_all_keys();
+                    injector.send(InjectAction::ReleaseAllKeys);
                 }
                 Message::LanguageSync {
                     lang_id,
@@ -540,15 +609,43 @@ fn run_client_session(
         }
 
         // 6. Seamlessly follow Windows desktop switches (Winlogon pre-login / Lock Screen / UAC <-> Default)
-        if last_desktop_poll.elapsed() >= Duration::from_millis(350) {
+        if last_desktop_poll.elapsed() >= Duration::from_millis(100) {
             last_desktop_poll = Instant::now();
             let active_desk = input_desktop_name();
             if !active_desk.is_empty() && active_desk != current_desktop {
-                current_desktop = active_desk;
-                attach_input_desktop();
-                hooks.stop();
-                let cap_dummy = Arc::new(AtomicBool::new(false));
-                *hooks = start_hooks(HookMode::ClientPassive, raw_tx.clone(), cap_dummy);
+                let res = injector.reattach();
+                if res.attached {
+                    current_desktop = if res.desktop_name.is_empty() {
+                        active_desk.clone()
+                    } else {
+                        res.desktop_name.clone()
+                    };
+                    last_attach_warn_desk.clear();
+                    hooks.stop();
+                    let cap_dummy = Arc::new(AtomicBool::new(false));
+                    *hooks = start_hooks(HookMode::ClientPassive, raw_tx.clone(), cap_dummy);
+                    // Make the pointer immediately visible when UAC Secure Desktop appears
+                    if current_desktop.eq_ignore_ascii_case("Winlogon") && is_entered {
+                        injector.send(InjectAction::RestoreCursorCenter);
+                    }
+                    if let Ok(mut s) = state.lock() {
+                        s.push_log(
+                            LogLevel::Info,
+                            format!("Switched input desktop -> '{}'", current_desktop),
+                        );
+                    }
+                } else if last_attach_warn_desk != active_desk {
+                    last_attach_warn_desk = active_desk.clone();
+                    if let Ok(mut s) = state.lock() {
+                        s.push_log(
+                            LogLevel::Warn,
+                            format!(
+                                "Failed to attach to desktop '{}' (error {}) - retrying",
+                                active_desk, res.win32_error
+                            ),
+                        );
+                    }
+                }
             }
         }
 

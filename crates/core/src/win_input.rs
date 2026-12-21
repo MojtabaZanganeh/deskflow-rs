@@ -1,6 +1,8 @@
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use deskflow_rs_protocol::MouseBtn;
 
@@ -94,6 +96,178 @@ impl Drop for HookHandle {
     }
 }
 
+/// Actions executed on the clean desktop-attached `InputInjector` worker thread.
+#[derive(Debug, Clone, Copy)]
+pub enum InjectAction {
+    MouseAbs {
+        norm_x: f32,
+        norm_y: f32,
+    },
+    MouseRel {
+        dx: i32,
+        dy: i32,
+    },
+    MouseButton {
+        button: MouseBtn,
+        pressed: bool,
+    },
+    MouseWheel {
+        dx: i32,
+        dy: i32,
+    },
+    Key {
+        vk: u16,
+        scan: u16,
+        extended: bool,
+        pressed: bool,
+    },
+    ReleaseAllKeys,
+    HideCursorCorner,
+    RestoreCursorCenter,
+    Stop,
+}
+
+/// Result returned whenever `InputInjector` spawns a thread to attach to the active input desktop.
+#[derive(Debug, Clone)]
+pub struct DesktopAttachResult {
+    pub desktop_name: String,
+    pub attached: bool,
+    pub win32_error: u32,
+}
+
+/// Dedicated clean worker thread that performs all `SendInput` / `SetCursorPos` calls on the
+/// currently active Windows input desktop (`Default` or UAC/Lock Screen `Winlogon`).
+///
+/// Running injection on a dedicated thread that has NO windows, NO hooks, and NO clipboard/IME
+/// calls guarantees `SetThreadDesktop(OpenInputDesktop(...))` succeeds reliably when Windows
+/// switches to the UAC Secure Desktop (just like original Deskflow's `MSWindowsDesks`).
+pub struct InputInjector {
+    tx: Option<Sender<InjectAction>>,
+    join: Option<thread::JoinHandle<()>>,
+    send_failed: Arc<AtomicBool>,
+    failed_action: Arc<Mutex<Option<InjectAction>>>,
+    last_reattach: Instant,
+    pub current_desktop: String,
+    pub last_attach_ok: bool,
+}
+
+impl InputInjector {
+    pub fn new() -> (Self, DesktopAttachResult) {
+        let send_failed = Arc::new(AtomicBool::new(false));
+        let failed_action = Arc::new(Mutex::new(None));
+        let (tx, join, res) = Self::spawn_worker(
+            Arc::clone(&send_failed),
+            Arc::clone(&failed_action),
+        );
+        let me = Self {
+            tx: Some(tx),
+            join: Some(join),
+            send_failed,
+            failed_action,
+            last_reattach: Instant::now(),
+            current_desktop: res.desktop_name.clone(),
+            last_attach_ok: res.attached,
+        };
+        (me, res)
+    }
+
+    fn spawn_worker(
+        send_failed: Arc<AtomicBool>,
+        failed_action: Arc<Mutex<Option<InjectAction>>>,
+    ) -> (Sender<InjectAction>, thread::JoinHandle<()>, DesktopAttachResult) {
+        let (tx, rx) = mpsc::channel::<InjectAction>();
+        let (ready_tx, ready_rx) = mpsc::channel::<DesktopAttachResult>();
+
+        let join = thread::Builder::new()
+            .name("deskflow-rs-injector".to_string())
+            .spawn(move || {
+                // Attach to the active input desktop FIRST before any other Win32 call!
+                // Hold the HDESK open until this thread exits so the desktop stays valid.
+                let (hdesk, attach) = platform::attach_current_thread_keep_handle();
+                let _ = ready_tx.send(attach);
+
+                while let Ok(action) = rx.recv() {
+                    if matches!(action, InjectAction::Stop) {
+                        break;
+                    }
+                    if !platform::exec_inject_action(action) {
+                        if let Ok(mut slot) = failed_action.lock() {
+                            *slot = Some(action);
+                        }
+                        send_failed.store(true, Ordering::SeqCst);
+                    }
+                }
+
+                platform::close_desktop_handle(hdesk);
+            })
+            .expect("failed to spawn input injector thread");
+
+        let res = ready_rx.recv().unwrap_or(DesktopAttachResult {
+            desktop_name: String::new(),
+            attached: false,
+            win32_error: 0,
+        });
+        (tx, join, res)
+    }
+
+    /// Stops the old worker thread and spawns a fresh clean thread attached to the current
+    /// active input desktop (`Default` or `Winlogon`).
+    pub fn reattach(&mut self) -> DesktopAttachResult {
+        self.stop_worker();
+        self.send_failed.store(false, Ordering::SeqCst);
+        self.last_reattach = Instant::now();
+        let (tx, join, res) = Self::spawn_worker(
+            Arc::clone(&self.send_failed),
+            Arc::clone(&self.failed_action),
+        );
+        self.tx = Some(tx);
+        self.join = Some(join);
+        self.last_attach_ok = res.attached;
+        if res.attached && !res.desktop_name.is_empty() {
+            self.current_desktop = res.desktop_name.clone();
+        }
+        res
+    }
+
+    /// Dispatches an input action. If a previous `SendInput` returned `0` (e.g., UAC opened
+    /// between desktop polls), immediately reattaches to the new desktop and replays once.
+    pub fn send(&mut self, action: InjectAction) -> Option<DesktopAttachResult> {
+        let mut reattach_res = None;
+        if self.send_failed.swap(false, Ordering::SeqCst)
+            && self.last_reattach.elapsed() >= Duration::from_millis(120)
+        {
+            let prev_desk = self.current_desktop.clone();
+            let retry_action = self.failed_action.lock().ok().and_then(|mut s| s.take());
+            let res = self.reattach();
+            if res.attached && !res.desktop_name.is_empty() && res.desktop_name != prev_desk {
+                if let (Some(prev), Some(tx)) = (retry_action, &self.tx) {
+                    let _ = tx.send(prev);
+                }
+            }
+            reattach_res = Some(res);
+        }
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(action);
+        }
+        reattach_res
+    }
+
+    pub fn stop_worker(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(InjectAction::Stop);
+        }
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+impl Drop for InputInjector {
+    fn drop(&mut self) {
+        self.stop_worker();
+    }
+}
+
 #[cfg(windows)]
 mod platform {
     use std::ptr;
@@ -103,7 +277,7 @@ mod platform {
     use std::thread;
 
     use deskflow_rs_protocol::MouseBtn;
-    use windows_sys::Win32::Foundation::{LPARAM, LRESULT, POINT, WPARAM};
+    use windows_sys::Win32::Foundation::{GetLastError, LPARAM, LRESULT, POINT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::StationsAndDesktops::{
         CloseDesktop, GetUserObjectInformationW, OpenInputDesktop, SetThreadDesktop,
@@ -135,7 +309,7 @@ mod platform {
         XBUTTON1, XBUTTON2,
     };
 
-    use super::{HookHandle, HookMode, RawInputEvent, ScreenBounds};
+    use super::{DesktopAttachResult, HookHandle, HookMode, InjectAction, RawInputEvent, ScreenBounds};
     use crate::language::AltShiftTracker;
 
     struct HookGlobals {
@@ -240,32 +414,146 @@ mod platform {
         }
     }
 
+    /// Opens the currently active input desktop using Deskflow's proven permission flags
+    /// (with fallbacks for varying Windows security descriptors).
+    fn open_input_desktop_handle() -> isize {
+        const GENERIC_WRITE: u32 = 0x4000_0000;
+        const DESKTOP_READOBJECTS: u32 = 0x0001;
+        const DESKTOP_CREATEWINDOW: u32 = 0x0002;
+        const DESKTOP_HOOKCONTROL: u32 = 0x0008;
+        const DESKTOP_WRITEOBJECTS: u32 = 0x0080;
+        const DESKTOP_ALL_ACCESS: u32 = 0x01FF;
+
+        unsafe {
+            let primary_access = DESKTOP_CREATEWINDOW
+                | DESKTOP_HOOKCONTROL
+                | DESKTOP_READOBJECTS
+                | DESKTOP_WRITEOBJECTS
+                | GENERIC_WRITE;
+            let mut hdesk = OpenInputDesktop(DF_ALLOWOTHERACCOUNTHOOK, 1, primary_access);
+            if hdesk.is_null() {
+                hdesk = OpenInputDesktop(0, 0, DESKTOP_ALL_ACCESS);
+            }
+            if hdesk.is_null() {
+                hdesk = OpenInputDesktop(
+                    0,
+                    0,
+                    DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_HOOKCONTROL,
+                );
+            }
+            hdesk as isize
+        }
+    }
+
+    fn query_desktop_handle_name(hdesk: isize) -> String {
+        if hdesk == 0 {
+            return String::new();
+        }
+        unsafe {
+            let mut buf = [0u16; 128];
+            let mut needed = 0u32;
+            let ok = GetUserObjectInformationW(
+                hdesk as _,
+                UOI_NAME,
+                buf.as_mut_ptr() as _,
+                (buf.len() * std::mem::size_of::<u16>()) as u32,
+                &mut needed,
+            );
+            if ok == 0 {
+                return String::new();
+            }
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            String::from_utf16_lossy(&buf[..len])
+        }
+    }
+
+    /// Attaches the calling clean thread to the active input desktop and returns the open
+    /// desktop handle so the caller keeps it alive for the thread's lifetime.
+    pub fn attach_current_thread_keep_handle() -> (isize, DesktopAttachResult) {
+        let hdesk = open_input_desktop_handle();
+        if hdesk == 0 {
+            let err = unsafe { GetLastError() };
+            return (
+                0,
+                DesktopAttachResult {
+                    desktop_name: input_desktop_name(),
+                    attached: false,
+                    win32_error: err,
+                },
+            );
+        }
+        let desktop_name = query_desktop_handle_name(hdesk);
+        let ok = unsafe { SetThreadDesktop(hdesk as _) != 0 };
+        if ok {
+            (
+                hdesk,
+                DesktopAttachResult {
+                    desktop_name,
+                    attached: true,
+                    win32_error: 0,
+                },
+            )
+        } else {
+            let err = unsafe { GetLastError() };
+            unsafe {
+                CloseDesktop(hdesk as _);
+            }
+            (
+                0,
+                DesktopAttachResult {
+                    desktop_name,
+                    attached: false,
+                    win32_error: err,
+                },
+            )
+        }
+    }
+
+    pub fn close_desktop_handle(handle: isize) {
+        if handle != 0 {
+            unsafe {
+                CloseDesktop(handle as _);
+            }
+        }
+    }
+
     /// Attaches the calling thread to the currently active input desktop (`Default` or `Winlogon`).
     /// Must be called on a thread that does not yet own any windows or hooks.
     pub fn attach_input_desktop() -> bool {
-        const GENERIC_ALL_ACCESS: u32 = 0x1000_0000;
-        const DESKTOP_HOOKCONTROL: u32 = 0x0008;
-        const DESKTOP_CREATEWINDOW: u32 = 0x0002;
-        const DESKTOP_WRITEOBJECTS: u32 = 0x0080;
-        const DESKTOP_READOBJECTS: u32 = 0x0001;
-        let access = GENERIC_ALL_ACCESS
-            | DESKTOP_HOOKCONTROL
-            | DESKTOP_CREATEWINDOW
-            | DESKTOP_WRITEOBJECTS
-            | DESKTOP_READOBJECTS;
+        let (hdesk, res) = attach_current_thread_keep_handle();
+        // CloseDesktop does not detach the thread; Windows keeps the desktop ref while active
+        close_desktop_handle(hdesk);
+        res.attached
+    }
 
-        unsafe {
-            let mut hdesk = OpenInputDesktop(DF_ALLOWOTHERACCOUNTHOOK, 1, access);
-            if hdesk.is_null() {
-                hdesk = OpenInputDesktop(0, 1, 0x01FF); // DESKTOP_ALL fallback
+    /// Executes a single input action on the current thread and returns `true` on success.
+    pub fn exec_inject_action(action: InjectAction) -> bool {
+        match action {
+            InjectAction::MouseAbs { norm_x, norm_y } => inject_mouse_abs_checked(norm_x, norm_y),
+            InjectAction::MouseRel { dx, dy } => inject_mouse_rel_checked(dx, dy),
+            InjectAction::MouseButton { button, pressed } => {
+                inject_mouse_button_checked(button, pressed)
             }
-            if hdesk.is_null() {
-                return false;
+            InjectAction::MouseWheel { dx, dy } => inject_mouse_wheel_checked(dx, dy),
+            InjectAction::Key {
+                vk,
+                scan,
+                extended,
+                pressed,
+            } => inject_key_checked(vk, scan, extended, pressed),
+            InjectAction::ReleaseAllKeys => {
+                release_all_keys();
+                true
             }
-            let ok = SetThreadDesktop(hdesk) != 0;
-            // CloseDesktop does not detach the thread; Windows keeps the desktop ref while active
-            CloseDesktop(hdesk);
-            ok
+            InjectAction::HideCursorCorner => {
+                hide_cursor_to_corner();
+                true
+            }
+            InjectAction::RestoreCursorCenter => {
+                restore_cursor_to_center();
+                true
+            }
+            InjectAction::Stop => true,
         }
     }
 
@@ -634,7 +922,7 @@ mod platform {
     }
 
     /// Injects an absolute mouse move using normalized `(0.0..=1.0)` coordinates.
-    pub fn inject_mouse_abs(norm_x: f32, norm_y: f32) {
+    pub fn inject_mouse_abs_checked(norm_x: f32, norm_y: f32) -> bool {
         let nx = (norm_x.clamp(0.0, 1.0) * 65535.0) as i32;
         let ny = (norm_y.clamp(0.0, 1.0) * 65535.0) as i32;
         let input = INPUT {
@@ -650,13 +938,15 @@ mod platform {
                 },
             },
         };
-        unsafe {
-            SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
-        }
+        unsafe { SendInput(1, &input, std::mem::size_of::<INPUT>() as i32) > 0 }
+    }
+
+    pub fn inject_mouse_abs(norm_x: f32, norm_y: f32) {
+        let _ = inject_mouse_abs_checked(norm_x, norm_y);
     }
 
     /// Injects a relative mouse delta in pixels.
-    pub fn inject_mouse_rel(dx: i32, dy: i32) {
+    pub fn inject_mouse_rel_checked(dx: i32, dy: i32) -> bool {
         let input = INPUT {
             r#type: INPUT_MOUSE,
             Anonymous: INPUT_0 {
@@ -670,13 +960,15 @@ mod platform {
                 },
             },
         };
-        unsafe {
-            SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
-        }
+        unsafe { SendInput(1, &input, std::mem::size_of::<INPUT>() as i32) > 0 }
+    }
+
+    pub fn inject_mouse_rel(dx: i32, dy: i32) {
+        let _ = inject_mouse_rel_checked(dx, dy);
     }
 
     /// Injects a mouse button press or release.
-    pub fn inject_mouse_button(button: MouseBtn, pressed: bool) {
+    pub fn inject_mouse_button_checked(button: MouseBtn, pressed: bool) -> bool {
         let (flags, data) = match (button, pressed) {
             (MouseBtn::Left, true) => (MOUSEEVENTF_LEFTDOWN, 0),
             (MouseBtn::Left, false) => (MOUSEEVENTF_LEFTUP, 0),
@@ -702,13 +994,15 @@ mod platform {
                 },
             },
         };
-        unsafe {
-            SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
-        }
+        unsafe { SendInput(1, &input, std::mem::size_of::<INPUT>() as i32) > 0 }
+    }
+
+    pub fn inject_mouse_button(button: MouseBtn, pressed: bool) {
+        let _ = inject_mouse_button_checked(button, pressed);
     }
 
     /// Injects vertical or horizontal scroll wheel deltas.
-    pub fn inject_mouse_wheel(dx: i32, dy: i32) {
+    pub fn inject_mouse_wheel_checked(dx: i32, dy: i32) -> bool {
         let mut inputs = Vec::with_capacity(2);
         if dy != 0 {
             inputs.push(INPUT {
@@ -740,19 +1034,24 @@ mod platform {
                 },
             });
         }
-        if !inputs.is_empty() {
-            unsafe {
-                SendInput(
-                    inputs.len() as u32,
-                    inputs.as_ptr(),
-                    std::mem::size_of::<INPUT>() as i32,
-                );
-            }
+        if inputs.is_empty() {
+            return true;
+        }
+        unsafe {
+            SendInput(
+                inputs.len() as u32,
+                inputs.as_ptr(),
+                std::mem::size_of::<INPUT>() as i32,
+            ) > 0
         }
     }
 
+    pub fn inject_mouse_wheel(dx: i32, dy: i32) {
+        let _ = inject_mouse_wheel_checked(dx, dy);
+    }
+
     /// Injects a keyboard event and tracks held keys so they can be released safely.
-    pub fn inject_key(vk: u16, scan: u16, extended: bool, pressed: bool) {
+    pub fn inject_key_checked(vk: u16, scan: u16, extended: bool, pressed: bool) -> bool {
         let mut flags = 0u32;
         if extended {
             flags |= KEYEVENTF_EXTENDEDKEY;
@@ -774,9 +1073,7 @@ mod platform {
             },
         };
 
-        unsafe {
-            SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
-        }
+        let ok = unsafe { SendInput(1, &input, std::mem::size_of::<INPUT>() as i32) > 0 };
 
         if let Ok(mut g) = HOOK_STATE.lock() {
             if pressed {
@@ -787,6 +1084,11 @@ mod platform {
                 g.pressed_keys.retain(|&(v, _, _)| v != vk);
             }
         }
+        ok
+    }
+
+    pub fn inject_key(vk: u16, scan: u16, extended: bool, pressed: bool) {
+        let _ = inject_key_checked(vk, scan, extended, pressed);
     }
 
     /// Releases every synthetic key currently believed to be held down.
@@ -829,7 +1131,7 @@ mod platform {
 
     use deskflow_rs_protocol::MouseBtn;
 
-    use super::{HookHandle, HookMode, RawInputEvent, ScreenBounds};
+    use super::{DesktopAttachResult, HookHandle, HookMode, InjectAction, RawInputEvent, ScreenBounds};
 
     pub fn ensure_dpi_aware() {}
     pub fn primary_screen_bounds() -> ScreenBounds {
@@ -845,6 +1147,20 @@ mod platform {
     pub fn set_park_point(_x: i32, _y: i32) {}
     pub fn input_desktop_name() -> String {
         String::new()
+    }
+    pub fn attach_current_thread_keep_handle() -> (isize, DesktopAttachResult) {
+        (
+            0,
+            DesktopAttachResult {
+                desktop_name: String::new(),
+                attached: false,
+                win32_error: 0,
+            },
+        )
+    }
+    pub fn close_desktop_handle(_handle: isize) {}
+    pub fn exec_inject_action(_action: InjectAction) -> bool {
+        true
     }
     pub fn attach_input_desktop() -> bool {
         false
