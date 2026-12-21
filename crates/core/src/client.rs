@@ -19,8 +19,9 @@ use crate::language::{
 };
 use crate::win_input::{
     attach_input_desktop, hide_cursor_to_corner, inject_key, inject_mouse_abs, inject_mouse_button,
-    inject_mouse_rel, inject_mouse_wheel, input_desktop_name, release_all_keys, start_hooks,
-    virtual_screen_bounds, HookHandle, HookMode, RawInputEvent,
+    inject_mouse_rel, inject_mouse_wheel, input_desktop_name, release_all_keys,
+    restore_cursor_to_center, start_hooks, virtual_screen_bounds, HookHandle, HookMode,
+    RawInputEvent,
 };
 
 pub fn run_client(
@@ -34,6 +35,8 @@ pub fn run_client(
     // Passive hook on client NEVER blocks local keys — it watches Alt+Shift chords
     // so pressing Alt+Shift physically on the client updates the server too!
     let mut hooks = start_hooks(HookMode::ClientPassive, raw_tx.clone(), capturing);
+    // Always ensure the client cursor starts visible after reboot or launch
+    restore_cursor_to_center();
 
     let mut attempt = 0u32;
 
@@ -89,6 +92,7 @@ pub fn run_client(
         );
 
         release_all_keys();
+        restore_cursor_to_center();
         if let Ok(mut s) = state.lock() {
             s.peers.clear();
         }
@@ -262,7 +266,7 @@ fn run_client_session(
     let mut clip_msg_seq: u64 = 1;
     let mut current_desktop = input_desktop_name();
     let mut last_desktop_poll = Instant::now();
-    // Dedicated injection thread? Track desktop cleanly on this loop so SendInput hits Winlogon/UAC too
+    let mut is_entered = false;
     attach_input_desktop();
 
     while !stop_flag.load(Ordering::SeqCst) && net_alive.load(Ordering::SeqCst) {
@@ -323,6 +327,7 @@ fn run_client_session(
                     norm_y,
                     active_lang,
                 } => {
+                    is_entered = true;
                     inject_mouse_abs(norm_x, norm_y);
                     if let Ok(mut s) = state.lock() {
                         s.active_screen = config.screen_name.clone();
@@ -343,8 +348,11 @@ fn run_client_session(
                 }
                 Message::ScreenLeave => {
                     release_all_keys();
-                    // Hide the client cursor off the bottom-right corner so no stray arrow stays on screen
-                    hide_cursor_to_corner();
+                    // Only hide the client cursor when returning control after a real ScreenEnter
+                    if is_entered {
+                        is_entered = false;
+                        hide_cursor_to_corner();
+                    }
                     if let Ok(mut s) = state.lock() {
                         s.active_screen = server_name.clone();
                         if let Some(p) = s.peers.first_mut() {

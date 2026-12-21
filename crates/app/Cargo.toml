@@ -13,6 +13,7 @@ deskflow-rs-protocol = { path = "../protocol" }
 deskflow-rs-core = { path = "../core" }
 eframe.workspace = true
 egui.workspace = true
+serde_json.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true

@@ -1,5 +1,5 @@
 #ifndef MyAppVersion
-  #define MyAppVersion "0.3.2"
+  #define MyAppVersion "0.3.6"
 #endif
 
 [Setup]
@@ -31,7 +31,6 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Additional shortcuts:"; Flags: unchecked
-Name: "installservice"; Description: "Install Pre-Login Windows Service (active before login, Lock Screen & UAC)"; GroupDescription: "Windows Service (Recommended):"
 Name: "startupicon"; Description: "Launch Deskflow RS tray UI automatically after Windows login"; GroupDescription: "Startup:"
 
 [Files]
@@ -52,8 +51,7 @@ var
   ResultCode: Integer;
 begin
   Result := '';
-  // Stop the Windows Service and terminate any running Deskflow RS processes BEFORE [Files]
-  // tries to overwrite deskflow-rs.exe and deskflow-rs-service.exe (fixes silent upgrade lock!).
+  // Always stop and terminate running Deskflow RS processes BEFORE [Files] overwrites them
   Exec(ExpandConstant('{sys}\sc.exe'), 'stop DeskflowRSService', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Sleep(600);
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM deskflow-rs-service.exe /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
@@ -67,14 +65,13 @@ end;
 ; Allow TCP port 24810 through Windows Firewall
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Deskflow RS"""; Flags: runhidden
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""Deskflow RS"" dir=in action=allow protocol=TCP localport=24810"; Flags: runhidden
-; Stop/remove any older service instance before registering the updated binary
-Filename: "{sys}\sc.exe"; Parameters: "stop DeskflowRSService"; Flags: runhidden; Tasks: installservice
-Filename: "{sys}\sc.exe"; Parameters: "delete DeskflowRSService"; Flags: runhidden; Tasks: installservice
-; Install LocalSystem Windows Service for pre-login Winlogon + Lock Screen + UAC support
-Filename: "{sys}\sc.exe"; Parameters: "create DeskflowRSService binPath= ""{app}\deskflow-rs-service.exe"" start= auto DisplayName= ""Deskflow RS Service"""; Flags: runhidden; Tasks: installservice
-Filename: "{sys}\sc.exe"; Parameters: "description DeskflowRSService ""Deskflow RS pre-login input sharing and bidirectional language sync service"""; Flags: runhidden; Tasks: installservice
-Filename: "{sys}\sc.exe"; Parameters: "failure DeskflowRSService reset= 60 actions= restart/2000/restart/2000/restart/5000"; Flags: runhidden; Tasks: installservice
-Filename: "{sys}\sc.exe"; Parameters: "start DeskflowRSService"; Flags: runhidden; Tasks: installservice
+; Always install and start LocalSystem background service (built-in, pre-login + Lock Screen + UAC)
+Filename: "{sys}\sc.exe"; Parameters: "stop DeskflowRSService"; Flags: runhidden
+Filename: "{sys}\sc.exe"; Parameters: "delete DeskflowRSService"; Flags: runhidden
+Filename: "{sys}\sc.exe"; Parameters: "create DeskflowRSService binPath= ""{app}\deskflow-rs-service.exe"" start= auto DisplayName= ""Deskflow RS Service"""; Flags: runhidden
+Filename: "{sys}\sc.exe"; Parameters: "description DeskflowRSService ""Deskflow RS background sharing and bidirectional language sync service"""; Flags: runhidden
+Filename: "{sys}\sc.exe"; Parameters: "failure DeskflowRSService reset= 60 actions= restart/2000/restart/2000/restart/5000"; Flags: runhidden
+Filename: "{sys}\sc.exe"; Parameters: "start DeskflowRSService"; Flags: runhidden
 ; Launch GUI after install (normal or silent auto-update)
 Filename: "{app}\deskflow-rs.exe"; Description: "Launch Deskflow RS"; Flags: nowait postinstall skipifsilent
 Filename: "{app}\deskflow-rs.exe"; Flags: nowait; Check: WizardSilent

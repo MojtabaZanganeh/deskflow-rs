@@ -2,13 +2,14 @@ use std::collections::VecDeque;
 
 use chrono::Local;
 use deskflow_rs_protocol::{AppRole, ScreenLayout};
+use serde::{Deserialize, Serialize};
 
 use crate::language::{layout_display_name, layout_short_code};
 
 const MAX_LOGS: usize = 300;
 const MAX_LANG_HISTORY: usize = 40;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RunState {
     Stopped,
     Starting,
@@ -40,7 +41,7 @@ impl RunState {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LogLevel {
     Info,
     Success,
@@ -48,14 +49,14 @@ pub enum LogLevel {
     Error,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LogEntry {
     pub timestamp: String,
     pub level: LogLevel,
     pub message: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LanguageInfo {
     pub lang_id: u16,
     pub hkl: u64,
@@ -84,7 +85,7 @@ impl LanguageInfo {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LanguageSyncEvent {
     pub timestamp: String,
     pub source: String,
@@ -93,7 +94,7 @@ pub struct LanguageSyncEvent {
     pub applied_ok: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerInfo {
     pub name: String,
     pub addr: String,
@@ -105,8 +106,9 @@ pub struct PeerInfo {
     pub is_focused: bool,
 }
 
-/// Snapshot of runtime state read by the GUI each frame.
-#[derive(Debug, Clone)]
+/// Snapshot of runtime state read by the GUI each frame (and persisted by `--service-agent`
+/// to `%PROGRAMDATA%\DeskflowRS\status.json` for seamless live display).
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineSnapshot {
     pub role: AppRole,
     pub run_state: RunState,
@@ -182,4 +184,18 @@ pub enum EngineCommand {
     ReturnToServer,
     TogglePause,
     SetMouseSpeed(f32),
+}
+
+/// Serializable command envelope passed from the GUI to the always-on background service agent
+/// via `%PROGRAMDATA%\DeskflowRS\cmd.json` (zero UAC prompts required!).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ServiceIpcCmd {
+    Start,
+    Stop,
+    Restart,
+    TogglePause,
+    ReturnToServer,
+    CycleLanguage,
+    SetLanguage(u16),
+    ClearLogs,
 }

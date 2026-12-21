@@ -892,10 +892,12 @@ pub fn run_server(
         thread::sleep(Duration::from_millis(3));
     }
 
-    // Clean shutdown
+    // Clean shutdown: release held keys on clients without hiding their cursors!
     for client in clients.values() {
         client.send(&Message::ReleaseAllKeys);
-        client.send(&Message::ScreenLeave);
+    }
+    if active_remote.is_some() {
+        crate::win_input::restore_cursor_to_center();
     }
     capturing.store(false, Ordering::SeqCst);
     sync_capture_flag(false);

@@ -5,21 +5,26 @@ mod topology_ui;
 mod tray;
 mod ui;
 
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
-use deskflow_rs_core::{service_ctl, startup, EngineHandle};
+use deskflow_rs_core::{service_ctl, startup, EngineCommand, EngineHandle, ServiceIpcCmd};
 use deskflow_rs_protocol::AppConfig;
 use tray::{TrayHandle, WINDOW_TITLE};
 use ui::DeskflowApp;
 
-/// Headless background engine launched by `deskflow-rs-service.exe` inside the
+/// Headless always-on background engine launched by `deskflow-rs-service.exe` inside the
 /// active console session (works on pre-login Winlogon, Lock Screen, UAC, and Default desktop).
 fn run_service_agent() {
     // CRITICAL: headless service agent has no eframe window, so explicitly enable DPI awareness
     // to match WH_MOUSE_LL physical coordinates (fixes 125%/150% mid-screen edge jumps & corner hide).
     deskflow_rs_core::win_input::ensure_dpi_aware();
+    deskflow_rs_core::win_input::restore_cursor_to_center();
 
     let cfg_path = AppConfig::shared_path();
+    let status_path = AppConfig::shared_status_path();
+    let status_tmp = status_path.with_extension("json.tmp");
+    let cmd_path = AppConfig::shared_cmd_path();
+
     let read_mtime = || -> Option<SystemTime> {
         std::fs::metadata(&cfg_path)
             .and_then(|m| m.modified())
@@ -35,10 +40,60 @@ fn run_service_agent() {
     let mut last_mtime = read_mtime();
     let mut config = AppConfig::load_from(&cfg_path);
     let mut engine = EngineHandle::new();
-    engine.start(config.clone());
+    let mut desired_running = config.auto_start_engine;
+    if desired_running {
+        engine.start(config.clone());
+    }
+
+    let mut last_status_write = Instant::now() - Duration::from_secs(1);
 
     loop {
-        std::thread::sleep(Duration::from_millis(350));
+        std::thread::sleep(Duration::from_millis(250));
+
+        // 1. Process commands posted by the GUI (no UAC prompts needed!)
+        if let Ok(raw_cmd) = std::fs::read_to_string(&cmd_path) {
+            let _ = std::fs::remove_file(&cmd_path);
+            if let Ok(cmd) = serde_json::from_str::<ServiceIpcCmd>(&raw_cmd) {
+                match cmd {
+                    ServiceIpcCmd::Start => {
+                        config = AppConfig::load_from(&cfg_path);
+                        last_mtime = read_mtime();
+                        desired_running = true;
+                        engine.start(config.clone());
+                    }
+                    ServiceIpcCmd::Stop => {
+                        desired_running = false;
+                        engine.stop();
+                        deskflow_rs_core::win_input::restore_cursor_to_center();
+                    }
+                    ServiceIpcCmd::Restart => {
+                        config = AppConfig::load_from(&cfg_path);
+                        last_mtime = read_mtime();
+                        desired_running = true;
+                        engine.stop();
+                        std::thread::sleep(Duration::from_millis(250));
+                        engine.start(config.clone());
+                    }
+                    ServiceIpcCmd::TogglePause => {
+                        engine.send_command(EngineCommand::TogglePause);
+                    }
+                    ServiceIpcCmd::ReturnToServer => {
+                        engine.send_command(EngineCommand::ReturnToServer);
+                    }
+                    ServiceIpcCmd::CycleLanguage => {
+                        engine.send_command(EngineCommand::CycleLanguage);
+                    }
+                    ServiceIpcCmd::SetLanguage(id) => {
+                        engine.trigger_language_switch(id);
+                    }
+                    ServiceIpcCmd::ClearLogs => {
+                        engine.clear_logs();
+                    }
+                }
+            }
+        }
+
+        // 2. Hot-reload shared config changes immediately when saved by the GUI
         let now_mtime = read_mtime();
         if now_mtime != last_mtime {
             last_mtime = now_mtime;
@@ -50,15 +105,36 @@ fn run_service_agent() {
                 && new_cfg.screen_name == config.screen_name
                 && new_cfg.language_sync_mode == config.language_sync_mode
                 && (new_cfg.client_mouse_speed - config.client_mouse_speed).abs() > 0.001;
+            let only_layout_changed = new_cfg.role == config.role
+                && new_cfg.bind_addr == config.bind_addr
+                && new_cfg.server_addr == config.server_addr
+                && new_cfg.port == config.port
+                && new_cfg.screen_name == config.screen_name
+                && new_cfg.language_sync_mode == config.language_sync_mode
+                && (new_cfg.client_mouse_speed - config.client_mouse_speed).abs() <= 0.001
+                && new_cfg.layout.nodes != config.layout.nodes;
 
             config = new_cfg;
-            if only_speed_changed {
-                engine.send_command(deskflow_rs_core::EngineCommand::SetMouseSpeed(
-                    config.client_mouse_speed,
-                ));
-            } else {
-                engine.stop();
-                engine.start(config.clone());
+            if desired_running {
+                if only_speed_changed {
+                    engine.send_command(EngineCommand::SetMouseSpeed(config.client_mouse_speed));
+                } else if only_layout_changed {
+                    engine.send_command(EngineCommand::UpdateLayout(config.layout.clone()));
+                } else {
+                    engine.stop();
+                    engine.start(config.clone());
+                }
+            }
+        }
+
+        // 3. Publish live status snapshot atomically so the GUI shows real peers, RTT & logs
+        if last_status_write.elapsed() >= Duration::from_millis(400) {
+            last_status_write = Instant::now();
+            let snap = engine.snapshot();
+            if let Ok(json) = serde_json::to_string(&snap) {
+                if std::fs::write(&status_tmp, json).is_ok() {
+                    let _ = std::fs::rename(&status_tmp, &status_path);
+                }
             }
         }
     }
@@ -67,7 +143,7 @@ fn run_service_agent() {
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
 
-    // Headless Pre-Login Service Agent mode (spawned by DeskflowRSService as LocalSystem)
+    // Headless Pre-Login Service Agent mode (spawned automatically by DeskflowRSService)
     if args.iter().any(|a| a == "--service-agent") {
         run_service_agent();
         return Ok(());

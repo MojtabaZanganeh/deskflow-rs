@@ -10,7 +10,7 @@ pub mod win_input;
 
 pub use events::{
     EngineCommand, EngineSnapshot, LanguageInfo, LanguageSyncEvent, LogEntry, LogLevel, PeerInfo,
-    RunState,
+    RunState, ServiceIpcCmd,
 };
 pub use language::{AltShiftTracker, LanguageGuard, layout_short_code, layout_display_name};
 

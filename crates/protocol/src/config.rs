@@ -167,6 +167,16 @@ impl AppConfig {
         }
     }
 
+    /// System-wide live status snapshot written by the always-on service agent for the GUI.
+    pub fn shared_status_path() -> PathBuf {
+        Self::shared_path().with_file_name("status.json")
+    }
+
+    /// System-wide command mailbox read by the always-on service agent (no UAC needed!).
+    pub fn shared_cmd_path() -> PathBuf {
+        Self::shared_path().with_file_name("cmd.json")
+    }
+
     /// Per-user config path under `%APPDATA%\DeskflowRS\config.json`.
     pub fn user_path() -> PathBuf {
         if let Ok(appdata) = std::env::var("APPDATA") {

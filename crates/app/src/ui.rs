@@ -4,7 +4,7 @@ use deskflow_rs_core::service_ctl::{self, ServiceStatus};
 use deskflow_rs_core::updater::{self, ReleaseInfo, UpdateCheckOutcome};
 use deskflow_rs_core::{
     layout_display_name, layout_short_code, startup, EngineCommand, EngineHandle, EngineSnapshot,
-    LogLevel, RunState,
+    LogLevel, RunState, ServiceIpcCmd,
 };
 use deskflow_rs_protocol::{AppConfig, AppRole, LanguageSyncMode, ScreenLayout};
 use egui::{CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, Ui, Vec2};
@@ -82,6 +82,8 @@ pub struct DeskflowApp {
     update_state: Arc<Mutex<UpdateUiState>>,
     service_status: ServiceStatus,
     last_service_poll: f64,
+    cached_service_snap: EngineSnapshot,
+    last_status_read: f64,
     local_ips: Vec<String>,
 }
 
@@ -93,10 +95,17 @@ impl DeskflowApp {
         let mut engine = EngineHandle::new();
         let service_status = service_ctl::query_service_status();
 
-        // When the Pre-Login Windows Service is running, it already owns the engine
-        // (working on Login screen, Lock screen, UAC, and Desktop). Avoid port conflicts!
+        // The integrated background service owns the engine whenever it is running
+        // (working seamlessly on Login screen, Lock screen, UAC, and Desktop).
         if config.auto_start_engine && service_status != ServiceStatus::Running {
             engine.start(config.clone());
+        }
+
+        let mut cached_service_snap = engine.snapshot();
+        if service_status == ServiceStatus::Running {
+            if let Some(live) = read_service_snapshot() {
+                cached_service_snap = live;
+            }
         }
 
         let update_state = Arc::new(Mutex::new(UpdateUiState::Idle));
@@ -116,6 +125,8 @@ impl DeskflowApp {
             update_state,
             service_status,
             last_service_poll: 0.0,
+            cached_service_snap,
+            last_status_read: 0.0,
             local_ips: deskflow_rs_core::get_local_lan_ips(),
         };
 
@@ -199,8 +210,41 @@ impl DeskflowApp {
         self.save_toast = Some((msg, ctx.input(|i| i.time) + 3.0));
     }
 
+    fn service_running(&self) -> bool {
+        self.service_status == ServiceStatus::Running
+    }
+
+    fn send_service_cmd(&self, cmd: &ServiceIpcCmd) {
+        let path = AppConfig::shared_cmd_path();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string(cmd) {
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, json).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
+        }
+    }
+
+    fn is_active_running(&self, snap: &EngineSnapshot) -> bool {
+        if self.service_running() {
+            snap.run_state.is_active() || snap.run_state == RunState::Starting
+        } else {
+            self.engine.is_running()
+        }
+    }
+
+    fn sync_port_from_text(&mut self) {
+        if let Ok(p) = self.port_text.trim().parse::<u16>() {
+            if p > 0 {
+                self.config.port = p;
+            }
+        }
+    }
+
     fn active_config_path(&self) -> std::path::PathBuf {
-        if self.service_status == ServiceStatus::Running {
+        if self.service_running() {
             AppConfig::shared_path()
         } else {
             AppConfig::default_path()
@@ -208,35 +252,33 @@ impl DeskflowApp {
     }
 
     fn save_config(&mut self, ctx: &egui::Context) {
-        if let Ok(p) = self.port_text.trim().parse::<u16>() {
-            if p > 0 {
-                self.config.port = p;
-            }
-        }
+        self.sync_port_from_text();
         let path = self.active_config_path();
         let msg = match self.config.save_to(&path) {
-            Ok(()) => {
-                if self.service_status == ServiceStatus::Running {
-                    "Saved (Service auto-reloading)".to_string()
-                } else {
-                    "Settings saved".to_string()
-                }
-            }
+            Ok(()) => "Settings saved".to_string(),
             Err(e) => format!("Save failed: {}", e),
         };
         self.save_toast = Some((msg, ctx.input(|i| i.time) + 2.8));
     }
 
-    fn toggle_engine(&mut self, ctx: &egui::Context) {
+    fn toggle_engine(&mut self, ctx: &egui::Context, snap: &EngineSnapshot) {
         self.restarting_until = None;
-        if self.service_status == ServiceStatus::Running {
-            let now = ctx.input(|i| i.time);
-            let msg = match service_ctl::stop_service() {
-                Ok(()) => "Service stopped".to_string(),
-                Err(e) => e,
-            };
-            self.service_status = service_ctl::query_service_status();
-            self.save_toast = Some((msg, now + 3.2));
+        let now = ctx.input(|i| i.time);
+        if self.service_running() {
+            if self.is_active_running(snap) {
+                self.send_service_cmd(&ServiceIpcCmd::Stop);
+                self.cached_service_snap.run_state = RunState::Stopped;
+                self.cached_service_snap.is_paused = false;
+                self.cached_service_snap.peers.clear();
+                self.last_status_read = now + 0.55;
+            } else {
+                self.sync_port_from_text();
+                let _ = self.config.save_to(&AppConfig::shared_path());
+                self.send_service_cmd(&ServiceIpcCmd::Start);
+                self.cached_service_snap.run_state = RunState::Starting;
+                self.cached_service_snap.error_message = None;
+                self.last_status_read = now + 0.55;
+            }
             return;
         }
         if self.engine.is_running() {
@@ -248,29 +290,15 @@ impl DeskflowApp {
 
     fn restart_engine(&mut self, ctx: &egui::Context) {
         let now = ctx.input(|i| i.time);
-        if self.service_status == ServiceStatus::Running {
-            if let Ok(p) = self.port_text.trim().parse::<u16>() {
-                if p > 0 {
-                    self.config.port = p;
-                }
-            }
+        if self.service_running() {
+            self.sync_port_from_text();
             let _ = self.config.save_to(&AppConfig::shared_path());
-            let msg = match service_ctl::restart_service() {
-                Ok(()) => {
-                    if self.config.role == AppRole::Client {
-                        format!(
-                            "Connecting to {}:{}",
-                            self.config.server_addr.trim(),
-                            self.config.port
-                        )
-                    } else {
-                        "Service restarted".to_string()
-                    }
-                }
-                Err(e) => e,
-            };
-            self.service_status = service_ctl::query_service_status();
-            self.save_toast = Some((msg, now + 3.2));
+            self.send_service_cmd(&ServiceIpcCmd::Restart);
+            self.cached_service_snap.run_state = RunState::Starting;
+            self.cached_service_snap.error_message = None;
+            self.last_status_read = now + 0.7;
+            self.restarting_until = Some(now + 0.7);
+            self.save_toast = Some(("Restarting...".to_string(), now + 1.5));
             return;
         }
         self.engine.stop();
@@ -279,21 +307,27 @@ impl DeskflowApp {
     }
 
     fn start_engine_with_saved_port(&mut self) {
-        if let Ok(p) = self.port_text.trim().parse::<u16>() {
-            if p > 0 {
-                self.config.port = p;
-            }
-        }
+        self.sync_port_from_text();
         let _ = self.config.save_to(&self.active_config_path());
-        if self.service_status == ServiceStatus::Running {
+        if self.service_running() {
             return;
         }
         self.engine.start(self.config.clone());
+    }
+
+    fn send_layout_update(&self) {
+        let _ = self.config.save_to(&self.active_config_path());
+        if !self.service_running() {
+            self.engine
+                .send_command(EngineCommand::UpdateLayout(self.config.layout.clone()));
+        }
     }
 }
 
 impl eframe::App for DeskflowApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let now = ctx.input(|i| i.time);
+
         // Handle System Tray events (works even while window is hidden)
         while let Ok(ev) = self.tray.rx.try_recv() {
             match ev {
@@ -302,10 +336,17 @@ impl eframe::App for DeskflowApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
                 TrayEvent::ToggleEngine => {
-                    self.toggle_engine(ctx);
+                    let cur = if self.service_running() {
+                        self.cached_service_snap.clone()
+                    } else {
+                        self.engine.snapshot()
+                    };
+                    self.toggle_engine(ctx, &cur);
                 }
                 TrayEvent::CycleLanguage => {
-                    if self.engine.is_running() {
+                    if self.service_running() {
+                        self.send_service_cmd(&ServiceIpcCmd::CycleLanguage);
+                    } else if self.engine.is_running() {
                         self.engine.send_command(EngineCommand::CycleLanguage);
                     }
                 }
@@ -339,18 +380,26 @@ impl eframe::App for DeskflowApp {
             return;
         }
 
-        let now = ctx.input(|i| i.time);
-
         if now - self.last_service_poll >= 3.0 {
             self.last_service_poll = now;
+            let prev = self.service_status;
             self.service_status = service_ctl::query_service_status();
+            if prev != ServiceStatus::Running && self.service_status == ServiceStatus::Running {
+                // Ensure the in-process engine releases the port if the background service came online
+                if self.engine.is_running() {
+                    self.engine.stop();
+                }
+                self.last_status_read = 0.0;
+            }
         }
 
-        // Complete visual restart transition after brief stop pause
+        // Complete visual restart transition after brief pause
         if let Some(until) = self.restarting_until {
             if now >= until {
                 self.restarting_until = None;
-                self.start_engine_with_saved_port();
+                if !self.service_running() {
+                    self.start_engine_with_saved_port();
+                }
                 self.save_toast = Some(("Restarted".to_string(), now + 2.2));
             } else {
                 ctx.request_repaint_after(std::time::Duration::from_millis(40));
@@ -358,7 +407,17 @@ impl eframe::App for DeskflowApp {
         }
 
         let pulse_phase = (now * 0.75).fract() as f32;
-        let snap = self.engine.snapshot();
+        let snap = if self.service_running() {
+            if now >= self.last_status_read {
+                self.last_status_read = now + 0.35;
+                if let Some(live) = read_service_snapshot() {
+                    self.cached_service_snap = live;
+                }
+            }
+            self.cached_service_snap.clone()
+        } else {
+            self.engine.snapshot()
+        };
 
         // Automatically replace the offline "CLIENT-PC" placeholder in the visual topology
         // with the real connected client name so edge arrangement matches what the user sees.
@@ -374,9 +433,7 @@ impl eframe::App for DeskflowApp {
                 }
             }
             if layout_changed {
-                let _ = self.config.save_to(&AppConfig::default_path());
-                self.engine
-                    .send_command(EngineCommand::UpdateLayout(self.config.layout.clone()));
+                self.send_layout_update();
             }
         }
 
@@ -385,12 +442,19 @@ impl eframe::App for DeskflowApp {
             .lock()
             .map(|st| matches!(*st, UpdateUiState::Checking | UpdateUiState::Installing))
             .unwrap_or(false);
-        if self.engine.is_running()
+        if self.service_running()
+            || self.engine.is_running()
             || snap.run_state.is_active()
             || self.restarting_until.is_some()
             || is_updating
         {
-            ctx.request_repaint_after(std::time::Duration::from_millis(60));
+            ctx.request_repaint_after(std::time::Duration::from_millis(
+                if self.is_active_running(&snap) || self.restarting_until.is_some() || is_updating {
+                    60
+                } else {
+                    250
+                },
+            ));
         }
 
         // Expire toast notification
@@ -463,8 +527,6 @@ impl DeskflowApp {
         // Live status mini-card
         let (state_label, state_color, is_pulsing) = if self.restarting_until.is_some() {
             ("Restarting", Palette::AMBER, true)
-        } else if self.service_status == ServiceStatus::Running {
-            ("Service Active", Palette::EMERALD, true)
         } else if snap.is_paused && snap.run_state.is_active() {
             ("Paused", Palette::AMBER, false)
         } else {
@@ -655,40 +717,11 @@ impl DeskflowApp {
             });
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let running = self.engine.is_running();
+                let running = self.is_active_running(snap);
                 let restarting = self.restarting_until.is_some();
-                let svc_running = self.service_status == ServiceStatus::Running;
 
                 if restarting {
                     status_pill(ui, "RESTARTING", Palette::AMBER, _pulse_phase);
-                } else if svc_running {
-                    if secondary_button(ui, "Stop Service", Palette::ROSE, Vec2::new(112.0, 38.0))
-                        .clicked()
-                    {
-                        self.toggle_engine(ui.ctx());
-                    }
-                    if self.config.role == AppRole::Client {
-                        if primary_button(
-                            ui,
-                            "Save & Connect",
-                            Palette::CYAN,
-                            Vec2::new(138.0, 38.0),
-                        )
-                        .clicked()
-                        {
-                            self.restart_engine(ui.ctx());
-                        }
-                    } else if secondary_button(
-                        ui,
-                        "Restart Service",
-                        Palette::CYAN,
-                        Vec2::new(124.0, 38.0),
-                    )
-                    .clicked()
-                    {
-                        self.restart_engine(ui.ctx());
-                    }
-                    status_pill(ui, "SERVICE ACTIVE", Palette::EMERALD, _pulse_phase);
                 } else {
                     let (btn_label, btn_color) = if running {
                         (
@@ -709,7 +742,7 @@ impl DeskflowApp {
                     };
 
                     if primary_button(ui, btn_label, btn_color, Vec2::new(132.0, 38.0)).clicked() {
-                        self.toggle_engine(ui.ctx());
+                        self.toggle_engine(ui.ctx(), snap);
                     }
 
                     if running {
@@ -728,12 +761,18 @@ impl DeskflowApp {
                             if secondary_button(ui, pause_lbl, pause_accent, Vec2::new(84.0, 38.0))
                                 .clicked()
                             {
-                                self.engine.send_command(EngineCommand::TogglePause);
+                                if self.service_running() {
+                                    self.send_service_cmd(&ServiceIpcCmd::TogglePause);
+                                } else {
+                                    self.engine.send_command(EngineCommand::TogglePause);
+                                }
                             }
 
                             if snap.is_paused {
                                 status_pill(ui, "PAUSED", Palette::AMBER, -1.0);
-                            } else if snap.active_screen != self.config.screen_name {
+                            } else if !snap.active_screen.is_empty()
+                                && snap.active_screen != self.config.screen_name
+                            {
                                 if secondary_button(
                                     ui,
                                     "Home",
@@ -742,7 +781,11 @@ impl DeskflowApp {
                                 )
                                 .clicked()
                                 {
-                                    self.engine.send_command(EngineCommand::ReturnToServer);
+                                    if self.service_running() {
+                                        self.send_service_cmd(&ServiceIpcCmd::ReturnToServer);
+                                    } else {
+                                        self.engine.send_command(EngineCommand::ReturnToServer);
+                                    }
                                 }
                             }
                         }
@@ -753,24 +796,6 @@ impl DeskflowApp {
     }
 
     fn render_overview(&mut self, ui: &mut Ui, snap: &EngineSnapshot, pulse_phase: f32) {
-        if self.service_status == ServiceStatus::Running {
-            card_accent(ui, Palette::EMERALD, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    status_pill(ui, "PRE-LOGIN SERVICE", Palette::EMERALD, pulse_phase);
-                    ui.label(
-                        RichText::new(format!(
-                            "Background service is running on port {} (active on Login Screen, Lock Screen & UAC).",
-                            self.config.port
-                        ))
-                        .size(12.5)
-                        .color(Palette::TEXT_PRIMARY),
-                    );
-                });
-            });
-            ui.add_space(12.0);
-        }
-
         // Error banner if present
         if let Some(err) = &snap.error_message {
             card_accent(ui, Palette::ROSE, |ui| {
@@ -793,7 +818,7 @@ impl DeskflowApp {
                         .color(Palette::TEXT_MUTED),
                 );
                 ui.add_space(6.0);
-                let running = self.engine.is_running();
+                let running = self.is_active_running(snap);
                 ui.add_enabled_ui(!running, |ui| {
                     for (role, label, accent) in [
                         (AppRole::Server, "Server (Share Mouse/KB)", Palette::VIOLET),
@@ -1004,8 +1029,7 @@ impl DeskflowApp {
                 true,
                 pulse_phase,
             ) {
-                self.engine
-                    .send_command(EngineCommand::UpdateLayout(self.config.layout.clone()));
+                self.send_layout_update();
             }
         });
     }
@@ -1024,15 +1048,13 @@ impl DeskflowApp {
                     if ghost_button(ui, "Reset Pair").clicked() {
                         self.config.layout =
                             ScreenLayout::default_pair(&self.config.screen_name, "CLIENT-PC");
-                        self.engine
-                            .send_command(EngineCommand::UpdateLayout(self.config.layout.clone()));
+                        self.send_layout_update();
                     }
                     if ghost_button(ui, "Swap Left / Right").clicked() {
                         for node in &mut self.config.layout.nodes {
                             node.grid_x = 1.0 - node.grid_x;
                         }
-                        self.engine
-                            .send_command(EngineCommand::UpdateLayout(self.config.layout.clone()));
+                        self.send_layout_update();
                     }
                 });
             });
@@ -1047,8 +1069,7 @@ impl DeskflowApp {
                 true,
                 pulse_phase,
             ) {
-                self.engine
-                    .send_command(EngineCommand::UpdateLayout(self.config.layout.clone()));
+                self.send_layout_update();
             }
         });
 
@@ -1250,10 +1271,26 @@ impl DeskflowApp {
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ghost_button(ui, "Refresh").clicked() {
-                        self.engine.refresh_local_languages();
+                        if self.service_running() {
+                            if let Some(live) = read_service_snapshot() {
+                                self.cached_service_snap = live;
+                            }
+                        } else {
+                            self.engine.refresh_local_languages();
+                        }
                     }
                     if ghost_button(ui, "Test Cycle Both PCs").clicked() {
-                        if self.engine.is_running() {
+                        if self.service_running() {
+                            if snap.run_state.is_active() {
+                                self.send_service_cmd(&ServiceIpcCmd::CycleLanguage);
+                            } else if let Some(first) = snap
+                                .local_languages
+                                .iter()
+                                .find(|l| l.lang_id != snap.local_active_lang)
+                            {
+                                self.send_service_cmd(&ServiceIpcCmd::SetLanguage(first.lang_id));
+                            }
+                        } else if self.engine.is_running() {
                             self.engine.send_command(EngineCommand::CycleLanguage);
                         } else if let Some(first) = snap
                             .local_languages
@@ -1303,7 +1340,11 @@ impl DeskflowApp {
                         .response
                         .interact(egui::Sense::click());
                     if resp.clicked() {
-                        self.engine.trigger_language_switch(lang.lang_id);
+                        if self.service_running() {
+                            self.send_service_cmd(&ServiceIpcCmd::SetLanguage(lang.lang_id));
+                        } else {
+                            self.engine.trigger_language_switch(lang.lang_id);
+                        }
                     }
                 }
             });
@@ -1359,93 +1400,6 @@ impl DeskflowApp {
     }
 
     fn render_settings(&mut self, ui: &mut Ui, ctx: &egui::Context) {
-        card_accent(ui, Palette::EMERALD, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Pre-Login Windows Service")
-                        .size(14.5)
-                        .strong()
-                        .color(Palette::TEXT_PRIMARY),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let color = match self.service_status {
-                        ServiceStatus::Running => Palette::EMERALD,
-                        ServiceStatus::Stopped => Palette::AMBER,
-                        ServiceStatus::NotInstalled => Palette::TEXT_MUTED,
-                    };
-                    status_pill(ui, self.service_status.label(), color, -1.0);
-                });
-            });
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new(
-                    "When installed via DeskflowRS-Setup-x64.exe, the background service runs as LocalSystem before login, on the Lock Screen (Win+L), across UAC prompts, and inside elevated Administrator windows.",
-                )
-                .size(11.5)
-                .color(Palette::TEXT_SECONDARY),
-            );
-            ui.add_space(8.0);
-            ui.horizontal(|ui| match self.service_status {
-                ServiceStatus::Running => {
-                    if secondary_button(
-                        ui,
-                        "Restart Service",
-                        Palette::CYAN,
-                        Vec2::new(128.0, 32.0),
-                    )
-                    .clicked()
-                    {
-                        let _ = self.config.save_to(&AppConfig::shared_path());
-                        let msg = match service_ctl::restart_service() {
-                            Ok(()) => "Service restarted".to_string(),
-                            Err(e) => e,
-                        };
-                        self.service_status = service_ctl::query_service_status();
-                        self.save_toast = Some((msg, ctx.input(|i| i.time) + 3.0));
-                    }
-                    if secondary_button(ui, "Stop Service", Palette::ROSE, Vec2::new(112.0, 32.0))
-                        .clicked()
-                    {
-                        let msg = match service_ctl::stop_service() {
-                            Ok(()) => "Service stopped".to_string(),
-                            Err(e) => e,
-                        };
-                        self.service_status = service_ctl::query_service_status();
-                        self.save_toast = Some((msg, ctx.input(|i| i.time) + 3.0));
-                    }
-                }
-                ServiceStatus::Stopped => {
-                    if primary_button(
-                        ui,
-                        "Start Service",
-                        Palette::EMERALD,
-                        Vec2::new(124.0, 32.0),
-                    )
-                    .clicked()
-                    {
-                        let _ = self.config.save_to(&AppConfig::shared_path());
-                        self.engine.stop();
-                        let msg = match service_ctl::start_service() {
-                            Ok(()) => "Service started".to_string(),
-                            Err(e) => e,
-                        };
-                        self.service_status = service_ctl::query_service_status();
-                        self.save_toast = Some((msg, ctx.input(|i| i.time) + 3.0));
-                    }
-                }
-                ServiceStatus::NotInstalled => {
-                    ui.label(
-                        RichText::new("Run DeskflowRS-Setup-x64.exe as Administrator to enable pre-login service mode.")
-                            .size(11.5)
-                            .color(Palette::AMBER),
-                    );
-                }
-            });
-        });
-
-        ui.add_space(14.0);
-
         card_accent(ui, Palette::VIOLET, |ui| {
             ui.set_width(ui.available_width());
             ui.label(
@@ -1531,7 +1485,7 @@ impl DeskflowApp {
                     0.05,
                     |v| format!("{:.2}x", v),
                 );
-                if speed_resp.changed() {
+                if speed_resp.changed() && !self.service_running() {
                     self.engine
                         .send_command(EngineCommand::SetMouseSpeed(self.config.client_mouse_speed));
                 }
@@ -1696,8 +1650,11 @@ impl DeskflowApp {
             if ghost_button(ui, "Reset to Defaults").clicked() {
                 self.config = AppConfig::default();
                 self.port_text = self.config.port.to_string();
-                self.engine
-                    .send_command(EngineCommand::SetMouseSpeed(self.config.client_mouse_speed));
+                let _ = self.config.save_to(&self.active_config_path());
+                if !self.service_running() {
+                    self.engine
+                        .send_command(EngineCommand::SetMouseSpeed(self.config.client_mouse_speed));
+                }
             }
         });
     }
@@ -1726,7 +1683,12 @@ impl DeskflowApp {
                 styled_input_with_hint(ui, &mut self.log_search, 210.0, "Filter logs...", 12.5, 6);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ghost_button(ui, "Clear").clicked() {
-                        self.engine.clear_logs();
+                        if self.service_running() {
+                            self.send_service_cmd(&ServiceIpcCmd::ClearLogs);
+                            self.cached_service_snap.logs.clear();
+                        } else {
+                            self.engine.clear_logs();
+                        }
                     }
                     ui.horizontal(|ui| {
                         toggle_switch(ui, &mut self.auto_scroll_logs);
@@ -1801,6 +1763,11 @@ impl DeskflowApp {
                     });
             });
     }
+}
+
+fn read_service_snapshot() -> Option<EngineSnapshot> {
+    let raw = std::fs::read_to_string(AppConfig::shared_status_path()).ok()?;
+    serde_json::from_str(&raw).ok()
 }
 
 fn centered_input(ui: &mut Ui, text: &mut String, width: f32) {

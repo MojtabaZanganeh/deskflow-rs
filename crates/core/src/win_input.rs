@@ -285,6 +285,13 @@ mod platform {
         (hx, hy)
     }
 
+    /// Moves the cursor back to the visible center of the virtual desktop
+    /// (called on startup, disconnect, or shutdown so the pointer is never stuck hidden).
+    pub fn restore_cursor_to_center() {
+        let b = virtual_screen_bounds();
+        set_cursor_pos(b.x + b.width / 2, b.y + b.height / 2);
+    }
+
     unsafe extern "system" fn raw_input_wnd_proc(
         hwnd: windows_sys::Win32::Foundation::HWND,
         msg: u32,
@@ -845,6 +852,7 @@ mod platform {
     pub fn hide_cursor_to_corner() -> (i32, i32) {
         (0, 0)
     }
+    pub fn restore_cursor_to_center() {}
     pub fn start_hooks(
         _mode: HookMode,
         _tx: Sender<RawInputEvent>,
@@ -869,6 +877,7 @@ mod platform {
 pub use platform::{
     attach_input_desktop, ensure_dpi_aware, get_cursor_pos, hide_cursor_to_corner, inject_key,
     inject_mouse_abs, inject_mouse_button, inject_mouse_rel, inject_mouse_wheel,
-    input_desktop_name, primary_screen_bounds, release_all_keys, set_cursor_pos, set_park_point,
-    start_hooks, stop_hook_thread, sync_capture_flag, virtual_screen_bounds,
+    input_desktop_name, primary_screen_bounds, release_all_keys, restore_cursor_to_center,
+    set_cursor_pos, set_park_point, start_hooks, stop_hook_thread, sync_capture_flag,
+    virtual_screen_bounds,
 };
