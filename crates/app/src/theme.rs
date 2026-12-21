@@ -71,8 +71,15 @@ pub fn apply_theme(ctx: &egui::Context) {
 
     style.visuals = visuals;
     style.spacing.item_spacing = Vec2::new(10.0, 8.0);
-    style.spacing.button_padding = Vec2::new(12.0, 7.0);
+    style.spacing.button_padding = Vec2::new(13.0, 7.0);
     style.spacing.interact_size = Vec2::new(40.0, 30.0);
+    style.spacing.slider_width = 240.0;
+    style.spacing.slider_rail_height = 6.0;
+    style.spacing.scroll.floating = false;
+    style.spacing.scroll.bar_width = 7.0;
+    style.spacing.scroll.handle_min_length = 28.0;
+    style.spacing.scroll.bar_inner_margin = 3.0;
+    style.spacing.scroll.bar_outer_margin = 2.0;
 
     ctx.set_style(style);
 }
@@ -163,6 +170,133 @@ pub fn draw_nav_icon(ui: &mut Ui, kind: u8, color: Color32) {
             }
         }
     }
+}
+
+/// Sleek dark-theme subtle button matching Obsidian Aurora cards (replaces raw `ui.button`).
+pub fn ghost_button(ui: &mut Ui, label: &str) -> Response {
+    let font = FontId::proportional(12.5);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font.clone(), Palette::TEXT_PRIMARY);
+    let size = Vec2::new((galley.size().x + 24.0).max(74.0), 31.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let hover = resp.hovered();
+    let down = resp.is_pointer_button_down_on();
+
+    let fill = if down {
+        Color32::from_rgb(20, 48, 66)
+    } else if hover {
+        Color32::from_rgb(33, 46, 70)
+    } else {
+        Color32::from_rgb(24, 34, 52)
+    };
+    let border = if hover || down {
+        Palette::CYAN
+    } else {
+        Palette::BORDER
+    };
+
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(8), fill);
+    p.rect_stroke(
+        rect,
+        CornerRadius::same(8),
+        Stroke::new(1.0, border),
+        StrokeKind::Inside,
+    );
+    p.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        font,
+        if hover {
+            Palette::TEXT_PRIMARY
+        } else {
+            Palette::TEXT_SECONDARY
+        },
+    );
+    resp
+}
+
+/// Custom vector-painted slider with obsidian track, glowing cyan fill, circular thumb,
+/// and live formatted value badge right beside it.
+pub fn styled_slider(
+    ui: &mut Ui,
+    value: &mut f32,
+    min: f32,
+    max: f32,
+    step: f32,
+    format_val: impl Fn(f32) -> String,
+) -> Response {
+    let mut changed = false;
+    let resp = ui
+        .horizontal(|ui| {
+            let track_w = 240.0;
+            let total_h = 24.0;
+            let (rect, mut sresp) =
+                ui.allocate_exact_size(Vec2::new(track_w, total_h), Sense::click_and_drag());
+
+            if sresp.clicked() || sresp.dragged() {
+                if let Some(pos) = sresp.interact_pointer_pos() {
+                    let pad = 9.0;
+                    let t = ((pos.x - (rect.left() + pad)) / (rect.width() - pad * 2.0))
+                        .clamp(0.0, 1.0);
+                    let mut raw = min + t * (max - min);
+                    if step > 0.0 {
+                        raw = (raw / step).round() * step;
+                    }
+                    let next = raw.clamp(min, max);
+                    if (next - *value).abs() > 0.0001 {
+                        *value = next;
+                        sresp.mark_changed();
+                        changed = true;
+                    }
+                }
+            }
+
+            let pad = 9.0;
+            let t = ((*value - min) / (max - min).max(0.0001)).clamp(0.0, 1.0);
+            let track_y = rect.center().y;
+            let left_x = rect.left() + pad;
+            let right_x = rect.right() - pad;
+            let thumb_x = egui::lerp(left_x..=right_x, t);
+
+            let p = ui.painter();
+            let rail = Rect::from_min_max(
+                egui::pos2(left_x, track_y - 3.5),
+                egui::pos2(right_x, track_y + 3.5),
+            );
+            p.rect_filled(rail, CornerRadius::same(4), Color32::from_rgb(36, 48, 70));
+
+            let active_rail = Rect::from_min_max(
+                egui::pos2(left_x, track_y - 3.5),
+                egui::pos2(thumb_x.max(left_x + 2.0), track_y + 3.5),
+            );
+            p.rect_filled(active_rail, CornerRadius::same(4), Palette::CYAN);
+
+            let thumb_r = if sresp.dragged() {
+                9.5
+            } else if sresp.hovered() {
+                8.8
+            } else {
+                7.6
+            };
+            let thumb_center = egui::pos2(thumb_x, track_y);
+            p.circle_filled(
+                thumb_center,
+                thumb_r + 3.0,
+                Color32::from_rgba_unmultiplied(56, 224, 248, 42),
+            );
+            p.circle_filled(thumb_center, thumb_r, Palette::TEXT_PRIMARY);
+            p.circle_stroke(thumb_center, thumb_r, Stroke::new(2.0, Palette::CYAN));
+
+            ui.add_space(6.0);
+            compact_badge(ui, &format_val(*value), Palette::CYAN);
+            sresp
+        })
+        .inner;
+    let _ = changed;
+    resp
 }
 
 /// Outlined accent button for secondary actions like Pause/Resume and Restart.

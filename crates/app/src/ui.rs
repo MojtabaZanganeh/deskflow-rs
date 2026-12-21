@@ -10,8 +10,8 @@ use deskflow_rs_protocol::{AppConfig, AppRole, LanguageSyncMode, ScreenLayout};
 use egui::{CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, TextEdit, Ui, Vec2};
 
 use crate::theme::{
-    card, card_accent, compact_badge, draw_logo, draw_nav_icon, metric_card, primary_button,
-    secondary_button, status_pill, toggle_switch, Palette,
+    card, card_accent, compact_badge, draw_logo, draw_nav_icon, ghost_button, metric_card,
+    primary_button, secondary_button, status_pill, styled_slider, toggle_switch, Palette,
 };
 use crate::topology_ui::draw_topology_canvas;
 use crate::tray::{TrayEvent, TrayHandle};
@@ -226,11 +226,16 @@ impl DeskflowApp {
         self.save_toast = Some((msg, ctx.input(|i| i.time) + 2.8));
     }
 
-    fn toggle_engine(&mut self) {
+    fn toggle_engine(&mut self, ctx: &egui::Context) {
         self.restarting_until = None;
         if self.service_status == ServiceStatus::Running {
-            let _ = service_ctl::stop_service();
+            let now = ctx.input(|i| i.time);
+            let msg = match service_ctl::stop_service() {
+                Ok(()) => "Service stopped".to_string(),
+                Err(e) => e,
+            };
             self.service_status = service_ctl::query_service_status();
+            self.save_toast = Some((msg, now + 3.2));
             return;
         }
         if self.engine.is_running() {
@@ -243,10 +248,28 @@ impl DeskflowApp {
     fn restart_engine(&mut self, ctx: &egui::Context) {
         let now = ctx.input(|i| i.time);
         if self.service_status == ServiceStatus::Running {
+            if let Ok(p) = self.port_text.trim().parse::<u16>() {
+                if p > 0 {
+                    self.config.port = p;
+                }
+            }
             let _ = self.config.save_to(&AppConfig::shared_path());
-            let _ = service_ctl::restart_service();
+            let msg = match service_ctl::restart_service() {
+                Ok(()) => {
+                    if self.config.role == AppRole::Client {
+                        format!(
+                            "Connecting to {}:{}",
+                            self.config.server_addr.trim(),
+                            self.config.port
+                        )
+                    } else {
+                        "Service restarted".to_string()
+                    }
+                }
+                Err(e) => e,
+            };
             self.service_status = service_ctl::query_service_status();
-            self.save_toast = Some(("Service restarted".to_string(), now + 2.5));
+            self.save_toast = Some((msg, now + 3.2));
             return;
         }
         self.engine.stop();
@@ -278,7 +301,7 @@ impl eframe::App for DeskflowApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
                 TrayEvent::ToggleEngine => {
-                    self.toggle_engine();
+                    self.toggle_engine(ctx);
                 }
                 TrayEvent::CycleLanguage => {
                     if self.engine.is_running() {
@@ -641,10 +664,26 @@ impl DeskflowApp {
                     if secondary_button(ui, "Stop Service", Palette::ROSE, Vec2::new(112.0, 38.0))
                         .clicked()
                     {
-                        self.toggle_engine();
+                        self.toggle_engine(ui.ctx());
                     }
-                    if secondary_button(ui, "Restart Service", Palette::CYAN, Vec2::new(124.0, 38.0))
+                    if self.config.role == AppRole::Client {
+                        if primary_button(
+                            ui,
+                            "Save & Connect",
+                            Palette::CYAN,
+                            Vec2::new(138.0, 38.0),
+                        )
                         .clicked()
+                        {
+                            self.restart_engine(ui.ctx());
+                        }
+                    } else if secondary_button(
+                        ui,
+                        "Restart Service",
+                        Palette::CYAN,
+                        Vec2::new(124.0, 38.0),
+                    )
+                    .clicked()
                     {
                         self.restart_engine(ui.ctx());
                     }
@@ -669,7 +708,7 @@ impl DeskflowApp {
                     };
 
                     if primary_button(ui, btn_label, btn_color, Vec2::new(132.0, 38.0)).clicked() {
-                        self.toggle_engine();
+                        self.toggle_engine(ui.ctx());
                     }
 
                     if running {
@@ -862,7 +901,7 @@ impl DeskflowApp {
                         compact_badge(ui, &endpoint, Palette::CYAN);
                     }
                     if let Some(primary_ip) = self.local_ips.first().cloned() {
-                        if ui.button("Copy IP").clicked() {
+                        if ghost_button(ui, "Copy IP").clicked() {
                             ui.ctx().copy_text(primary_ip.clone());
                             self.save_toast = Some((
                                 format!("Copied {}", primary_ip),
@@ -870,7 +909,7 @@ impl DeskflowApp {
                             ));
                         }
                     }
-                    if ui.button("Refresh").clicked() {
+                    if ghost_button(ui, "Refresh").clicked() {
                         self.local_ips = deskflow_rs_core::get_local_lan_ips();
                     }
                 });
@@ -919,7 +958,7 @@ impl DeskflowApp {
                         .color(Palette::TEXT_PRIMARY),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Edit Layout").clicked() {
+                    if ghost_button(ui, "Edit Layout").clicked() {
                         self.tab = NavTab::Screens;
                     }
                 });
@@ -951,13 +990,13 @@ impl DeskflowApp {
                         .color(Palette::TEXT_PRIMARY),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Reset Pair").clicked() {
+                    if ghost_button(ui, "Reset Pair").clicked() {
                         self.config.layout =
                             ScreenLayout::default_pair(&self.config.screen_name, "CLIENT-PC");
                         self.engine
                             .send_command(EngineCommand::UpdateLayout(self.config.layout.clone()));
                     }
-                    if ui.button("Swap Left / Right").clicked() {
+                    if ghost_button(ui, "Swap Left / Right").clicked() {
                         for node in &mut self.config.layout.nodes {
                             node.grid_x = 1.0 - node.grid_x;
                         }
@@ -1179,10 +1218,10 @@ impl DeskflowApp {
                         .color(Palette::TEXT_PRIMARY),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Refresh").clicked() {
+                    if ghost_button(ui, "Refresh").clicked() {
                         self.engine.refresh_local_languages();
                     }
-                    if ui.button("Test Cycle Both PCs").clicked() {
+                    if ghost_button(ui, "Test Cycle Both PCs").clicked() {
                         if self.engine.is_running() {
                             self.engine.send_command(EngineCommand::CycleLanguage);
                         } else if let Some(first) = snap
@@ -1452,13 +1491,17 @@ impl DeskflowApp {
                         .size(11.5)
                         .color(Palette::TEXT_SECONDARY),
                 );
-                ui.add_space(4.0);
-                let resp = ui.add(
-                    egui::Slider::new(&mut self.config.client_mouse_speed, 0.25..=3.0)
-                        .step_by(0.05)
-                        .suffix("x"),
-                );
-                if resp.changed() {
+                ui.add_space(5.0);
+                if styled_slider(
+                    ui,
+                    &mut self.config.client_mouse_speed,
+                    0.25,
+                    3.0,
+                    0.05,
+                    |v| format!("{:.2}x", v),
+                )
+                .changed()
+                {
                     self.engine
                         .send_command(EngineCommand::SetMouseSpeed(self.config.client_mouse_speed));
                 }
@@ -1477,10 +1520,15 @@ impl DeskflowApp {
                         .size(11.5)
                         .color(Palette::TEXT_SECONDARY),
                 );
-                ui.add_space(4.0);
-                ui.add(
-                    egui::Slider::new(&mut self.config.edge_deadzone_px, 4..=80).suffix(" px"),
-                );
+                ui.add_space(5.0);
+                let mut edge_f = self.config.edge_deadzone_px as f32;
+                if styled_slider(ui, &mut edge_f, 4.0, 80.0, 2.0, |v| {
+                    format!("{} px", v.round() as i32)
+                })
+                .changed()
+                {
+                    self.config.edge_deadzone_px = edge_f.round() as i32;
+                }
             });
 
             ui.add_space(12.0);
@@ -1491,12 +1539,15 @@ impl DeskflowApp {
                         .strong()
                         .color(Palette::TEXT_PRIMARY),
                 );
-                ui.add_space(4.0);
-                ui.add(
-                    egui::Slider::new(&mut self.config.reconnect_interval_ms, 500..=10000)
-                        .step_by(250.0)
-                        .suffix(" ms"),
-                );
+                ui.add_space(5.0);
+                let mut rec_f = self.config.reconnect_interval_ms as f32;
+                if styled_slider(ui, &mut rec_f, 500.0, 10000.0, 250.0, |v| {
+                    format!("{} ms", v.round() as u64)
+                })
+                .changed()
+                {
+                    self.config.reconnect_interval_ms = rec_f.round() as u64;
+                }
             });
         });
 
@@ -1609,7 +1660,7 @@ impl DeskflowApp {
             {
                 self.save_config(ctx);
             }
-            if ui.button("Reset to Defaults").clicked() {
+            if ghost_button(ui, "Reset to Defaults").clicked() {
                 self.config = AppConfig::default();
                 self.port_text = self.config.port.to_string();
                 self.engine
@@ -1629,10 +1680,12 @@ impl DeskflowApp {
                     (LogFilter::Error, "Error"),
                 ] {
                     let selected = self.log_filter == filter;
-                    if ui
-                        .selectable_label(selected, RichText::new(label).strong())
-                        .clicked()
-                    {
+                    let clicked = if selected {
+                        secondary_button(ui, label, Palette::CYAN, Vec2::new(56.0, 29.0)).clicked()
+                    } else {
+                        ghost_button(ui, label).clicked()
+                    };
+                    if clicked {
                         self.log_filter = filter;
                     }
                 }
@@ -1640,13 +1693,21 @@ impl DeskflowApp {
                 ui.add(
                     TextEdit::singleline(&mut self.log_search)
                         .hint_text("Filter logs...")
-                        .desired_width(180.0),
+                        .margin(Margin::symmetric(10, 6))
+                        .desired_width(190.0),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Clear").clicked() {
+                    if ghost_button(ui, "Clear").clicked() {
                         self.engine.clear_logs();
                     }
-                    ui.checkbox(&mut self.auto_scroll_logs, "Auto-scroll");
+                    ui.horizontal(|ui| {
+                        toggle_switch(ui, &mut self.auto_scroll_logs);
+                        ui.label(
+                            RichText::new("Auto-scroll")
+                                .size(12.0)
+                                .color(Palette::TEXT_SECONDARY),
+                        );
+                    });
                 });
             });
         });
