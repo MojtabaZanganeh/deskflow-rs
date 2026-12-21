@@ -20,8 +20,8 @@ use crate::language::{
     layout_short_code, next_language_id, LanguageGuard,
 };
 use crate::win_input::{
-    get_cursor_pos, set_cursor_pos, set_park_point, start_hooks, sync_capture_flag,
-    virtual_screen_bounds, HookMode, RawInputEvent,
+    get_cursor_pos, hide_cursor_to_corner, set_cursor_pos, set_park_point, start_hooks,
+    sync_capture_flag, virtual_screen_bounds, HookMode, RawInputEvent,
 };
 
 struct ConnectedClient {
@@ -355,16 +355,18 @@ pub fn run_server(
                             if allow_from_client && !lang_guard.is_stale_remote(seq) {
                                 lang_guard.mark_remote_applied(seq, lang_id);
                                 let ok = apply_language_id(lang_id, config.fallback_hotkey_pulse);
+                                let actual_lang = get_active_lang_id();
+                                // Always record the actual resulting layout so polling never bounces an old layout back
+                                lang_guard.mark_remote_applied(seq, actual_lang);
                                 if let Ok(mut s) = state.lock() {
-                                    s.local_active_lang = get_active_lang_id();
+                                    s.local_active_lang = actual_lang;
                                     s.record_language_event(source.clone(), lang_id, ok);
                                     s.push_log(
                                         if ok { LogLevel::Info } else { LogLevel::Warn },
                                         format!(
-                                            "Language synced from client '{}' -> {} (0x{:04X})",
+                                            "Language synced from client '{}' -> {}",
                                             source,
                                             layout_short_code(lang_id),
-                                            lang_id
                                         ),
                                     );
                                 }
@@ -519,14 +521,20 @@ pub fn run_server(
                     {
                         if active_remote.is_some() && config.sync_server_when_on_client {
                             // User pressed Alt+Shift while controlling a client:
-                            // proactively switch server + broadcast to ALL clients so both match!
+                            // release held modifiers on the client first, then switch BOTH PCs to the exact same language.
+                            if let Some(remote) = &active_remote {
+                                if let Some(c) = clients.get(&remote.client_id) {
+                                    c.send(&Message::ReleaseAllKeys);
+                                }
+                            }
                             let installed = get_installed_languages();
                             if let Some(next_lang) =
                                 next_language_id(&installed, get_active_lang_id())
                             {
                                 let ok = apply_language_id(next_lang, config.fallback_hotkey_pulse);
+                                let actual_lang = get_active_lang_id();
                                 let hkl = get_active_hkl();
-                                let seq = lang_guard.next_local_seq(next_lang);
+                                let seq = lang_guard.next_local_seq(actual_lang);
                                 let msg = Message::LanguageSync {
                                     lang_id: next_lang,
                                     hkl,
@@ -657,12 +665,11 @@ pub fn run_server(
                                     let (entry_x, entry_y) =
                                         ScreenLayout::entry_coords(edge, norm_x, norm_y);
 
-                                    let park_x = bounds.x + bounds.width / 2;
-                                    let park_y = bounds.y + bounds.height / 2;
+                                    // Hide server cursor cleanly off the bottom-right corner
+                                    // while Raw Input delivers smooth unclamped deltas to the client.
                                     capturing.store(true, Ordering::SeqCst);
                                     sync_capture_flag(true);
-                                    set_cursor_pos(park_x, park_y);
-                                    set_park_point(park_x, park_y);
+                                    hide_cursor_to_corner();
 
                                     let srv_lang = get_active_lang_id();
                                     let _ = client.send(&Message::ScreenEnter {

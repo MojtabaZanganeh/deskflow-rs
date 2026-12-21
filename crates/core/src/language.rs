@@ -206,7 +206,7 @@ impl LanguageGuard {
             self.next_seq = seq + 1;
         }
         self.last_known_lang = lang_id;
-        self.suppress_until = Instant::now() + Duration::from_millis(400);
+        self.suppress_until = Instant::now() + Duration::from_millis(750);
     }
 
     /// Returns `true` if `seq` looks like a duplicate/stale remote packet.
@@ -305,10 +305,14 @@ mod platform {
 
     /// Applies the specified `lang_id` to the active foreground window (and its focused child).
     ///
-    /// Uses `GetGUIThreadInfo` to target the exact focused child control (essential for
-    /// Chrome, VS Code, Electron, Explorer, and Windows Terminal). Falls back to pulsing
-    /// `Alt + Shift` if `fallback_pulse` is enabled and Windows ignored the message.
+    /// Checks first if the foreground thread is already using `lang_id` to avoid
+    /// double-toggling when a forwarded `Alt+Shift` already switched the layout.
     pub fn apply_language_id(lang_id: u16, fallback_pulse: bool) -> bool {
+        // Fast path: already on the requested language — do NOT double-toggle!
+        if (get_active_lang_id() & 0x03FF) == (lang_id & 0x03FF) {
+            return true;
+        }
+
         let installed = get_installed_languages();
         let target_hkl_val = installed
             .iter()
@@ -376,10 +380,9 @@ mod platform {
             ActivateKeyboardLayout(target_hkl, 0);
         }
 
-        // Wait briefly and verify whether the foreground thread actually switched
-        thread::sleep(Duration::from_millis(55));
-        let now_lang = get_active_lang_id();
-        if (now_lang & 0x03FF) == (lang_id & 0x03FF) {
+        // Wait for Windows/app to finish processing WM_INPUTLANGCHANGEREQUEST
+        thread::sleep(Duration::from_millis(95));
+        if (get_active_lang_id() & 0x03FF) == (lang_id & 0x03FF) {
             return true;
         }
 
@@ -387,7 +390,7 @@ mod platform {
             // Try up to installed.len() pulses so we land on the exact requested language
             for _ in 0..installed.len().min(4) {
                 send_alt_shift_pulse();
-                thread::sleep(Duration::from_millis(75));
+                thread::sleep(Duration::from_millis(95));
                 if (get_active_lang_id() & 0x03FF) == (lang_id & 0x03FF) {
                     return true;
                 }

@@ -106,6 +106,10 @@ mod platform {
     use windows_sys::Win32::Foundation::{LPARAM, LRESULT, POINT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::Input::{
+        GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE,
+        RAWINPUTHEADER, RIDEV_INPUTSINK, RID_INPUT, RIM_TYPEMOUSE,
+    };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
         KEYEVENTF_KEYUP, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
@@ -115,14 +119,15 @@ mod platform {
         VK_LMENU, VK_MENU, VK_RCONTROL, VK_RMENU, VK_SCROLL,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics,
-        PostThreadMessageW, SetCursorPos, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
-        HHOOK, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, LLMHF_INJECTED, MSG,
+        CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+        GetCursorPos, GetMessageW, GetSystemMetrics, PostThreadMessageW, RegisterClassW,
+        SetCursorPos, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HHOOK,
+        HWND_MESSAGE, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, LLMHF_INJECTED, MSG,
         MSLLHOOKSTRUCT, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
-        SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP,
-        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-        WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
-        WM_XBUTTONDOWN, WM_XBUTTONUP, XBUTTON1, XBUTTON2,
+        SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_INPUT, WM_KEYDOWN,
+        WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
+        WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN,
+        WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, XBUTTON1, XBUTTON2,
     };
 
     use super::{HookHandle, HookMode, RawInputEvent, ScreenBounds};
@@ -200,6 +205,54 @@ mod platform {
         PARK_Y.store(y, Ordering::SeqCst);
     }
 
+    /// Moves the cursor to the invisible extreme bottom-right corner of the virtual desktop
+    /// so its graphic (drawn down-right from hotspot `(0,0)`) disappears completely from view.
+    /// Never modifies global OS cursor resources, so even killing the process leaves Windows intact.
+    pub fn hide_cursor_to_corner() -> (i32, i32) {
+        let b = virtual_screen_bounds();
+        let hx = b.x + b.width - 1;
+        let hy = b.y + b.height - 1;
+        set_cursor_pos(hx, hy);
+        (hx, hy)
+    }
+
+    unsafe extern "system" fn raw_input_wnd_proc(
+        hwnd: windows_sys::Win32::Foundation::HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if msg == WM_INPUT && CAPTURING.load(Ordering::SeqCst) {
+            let mut size: u32 = std::mem::size_of::<RAWINPUT>() as u32;
+            let mut raw: RAWINPUT = std::mem::zeroed();
+            let copied = GetRawInputData(
+                lparam as HRAWINPUT,
+                RID_INPUT,
+                &mut raw as *mut RAWINPUT as *mut _,
+                &mut size,
+                std::mem::size_of::<RAWINPUTHEADER>() as u32,
+            );
+            if copied != u32::MAX && raw.header.dwType == RIM_TYPEMOUSE {
+                let mouse = raw.data.mouse;
+                // Only emit pure hardware relative deltas (bit 0 == 0 => MOUSE_MOVE_RELATIVE)
+                if (mouse.usFlags & 1) == 0 && (mouse.lLastX != 0 || mouse.lLastY != 0) {
+                    if let Ok(g) = HOOK_STATE.lock() {
+                        if let Some(tx) = &g.tx {
+                            let _ = tx.send(RawInputEvent::MouseMove {
+                                x: 0,
+                                y: 0,
+                                dx: mouse.lLastX,
+                                dy: mouse.lLastY,
+                            });
+                        }
+                    }
+                }
+            }
+            return 0;
+        }
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+
     pub fn start_hooks(
         mode: HookMode,
         tx: Sender<RawInputEvent>,
@@ -233,6 +286,58 @@ mod platform {
                     ptr::null_mut()
                 };
 
+                // Hidden message-only window receiving unclamped Raw Input mouse deltas
+                // while the real cursor is parked invisibly in the bottom-right corner.
+                let raw_hwnd = if mode == HookMode::Server {
+                    let cls: Vec<u16> = "DeskflowRSRawInputClass"
+                        .encode_utf16()
+                        .chain(std::iter::once(0))
+                        .collect();
+                    let wc = WNDCLASSW {
+                        style: 0,
+                        lpfnWndProc: Some(raw_input_wnd_proc),
+                        cbClsExtra: 0,
+                        cbWndExtra: 0,
+                        hInstance: hmod,
+                        hIcon: ptr::null_mut(),
+                        hCursor: ptr::null_mut(),
+                        hbrBackground: ptr::null_mut(),
+                        lpszMenuName: ptr::null(),
+                        lpszClassName: cls.as_ptr(),
+                    };
+                    RegisterClassW(&wc);
+                    let hwnd = CreateWindowExW(
+                        0,
+                        cls.as_ptr(),
+                        cls.as_ptr(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        HWND_MESSAGE,
+                        ptr::null_mut(),
+                        hmod,
+                        ptr::null(),
+                    );
+                    if !hwnd.is_null() {
+                        let rid = RAWINPUTDEVICE {
+                            usUsagePage: 0x01, // Generic Desktop Controls
+                            usUsage: 0x02,     // Mouse
+                            dwFlags: RIDEV_INPUTSINK,
+                            hwndTarget: hwnd,
+                        };
+                        RegisterRawInputDevices(
+                            &rid,
+                            1,
+                            std::mem::size_of::<RAWINPUTDEVICE>() as u32,
+                        );
+                    }
+                    hwnd
+                } else {
+                    ptr::null_mut()
+                };
+
                 let mut msg = MSG {
                     hwnd: ptr::null_mut(),
                     message: 0,
@@ -248,6 +353,9 @@ mod platform {
                     DispatchMessageW(&msg);
                 }
 
+                if !raw_hwnd.is_null() {
+                    DestroyWindow(raw_hwnd);
+                }
                 if !kb_hook.is_null() {
                     UnhookWindowsHookEx(kb_hook);
                 }
@@ -366,15 +474,13 @@ mod platform {
             let capturing = CAPTURING.load(Ordering::SeqCst);
 
             let event = match msg {
-                WM_MOUSEMOVE => {
+                WM_MOUSEMOVE if !capturing => {
                     let px = PARK_X.load(Ordering::SeqCst);
                     let py = PARK_Y.load(Ordering::SeqCst);
                     let dx = info.pt.x - px;
                     let dy = info.pt.y - py;
-                    if !capturing {
-                        PARK_X.store(info.pt.x, Ordering::SeqCst);
-                        PARK_Y.store(info.pt.y, Ordering::SeqCst);
-                    }
+                    PARK_X.store(info.pt.x, Ordering::SeqCst);
+                    PARK_Y.store(info.pt.y, Ordering::SeqCst);
                     Some(RawInputEvent::MouseMove {
                         x: info.pt.x,
                         y: info.pt.y,
@@ -382,6 +488,7 @@ mod platform {
                         dy,
                     })
                 }
+                WM_MOUSEMOVE => None,
                 WM_LBUTTONDOWN if capturing => Some(RawInputEvent::MouseButton {
                     button: MouseBtn::Left,
                     pressed: true,
@@ -655,6 +762,9 @@ mod platform {
     }
     pub fn set_cursor_pos(_x: i32, _y: i32) {}
     pub fn set_park_point(_x: i32, _y: i32) {}
+    pub fn hide_cursor_to_corner() -> (i32, i32) {
+        (0, 0)
+    }
     pub fn start_hooks(
         _mode: HookMode,
         _tx: Sender<RawInputEvent>,
@@ -677,7 +787,7 @@ mod platform {
 }
 
 pub use platform::{
-    get_cursor_pos, inject_key, inject_mouse_abs, inject_mouse_button, inject_mouse_rel,
-    inject_mouse_wheel, primary_screen_bounds, release_all_keys, set_cursor_pos, set_park_point,
-    start_hooks, stop_hook_thread, sync_capture_flag, virtual_screen_bounds,
+    get_cursor_pos, hide_cursor_to_corner, inject_key, inject_mouse_abs, inject_mouse_button,
+    inject_mouse_rel, inject_mouse_wheel, primary_screen_bounds, release_all_keys, set_cursor_pos,
+    set_park_point, start_hooks, stop_hook_thread, sync_capture_flag, virtual_screen_bounds,
 };

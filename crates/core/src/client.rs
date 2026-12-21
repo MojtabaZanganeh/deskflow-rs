@@ -18,8 +18,9 @@ use crate::language::{
     layout_short_code, next_language_id, LanguageGuard,
 };
 use crate::win_input::{
-    inject_key, inject_mouse_abs, inject_mouse_button, inject_mouse_rel, inject_mouse_wheel,
-    release_all_keys, start_hooks, virtual_screen_bounds, HookMode, RawInputEvent,
+    hide_cursor_to_corner, inject_key, inject_mouse_abs, inject_mouse_button, inject_mouse_rel,
+    inject_mouse_wheel, release_all_keys, start_hooks, virtual_screen_bounds, HookMode,
+    RawInputEvent,
 };
 
 pub fn run_client(
@@ -317,10 +318,13 @@ fn run_client_session(
                     {
                         lang_guard.mark_remote_applied(0, active_lang);
                         let _ = apply_language_id(active_lang, config.fallback_hotkey_pulse);
+                        lang_guard.mark_remote_applied(0, get_active_lang_id());
                     }
                 }
                 Message::ScreenLeave => {
                     release_all_keys();
+                    // Hide the client cursor off the bottom-right corner so no stray arrow stays on screen
+                    hide_cursor_to_corner();
                     if let Ok(mut s) = state.lock() {
                         s.active_screen = server_name.clone();
                         if let Some(p) = s.peers.first_mut() {
@@ -364,8 +368,11 @@ fn run_client_session(
                     if allow && !lang_guard.is_stale_remote(seq) {
                         lang_guard.mark_remote_applied(seq, lang_id);
                         let ok = apply_language_id(lang_id, config.fallback_hotkey_pulse);
+                        let actual_lang = get_active_lang_id();
+                        // Always record the actual resulting layout so polling never bounces the old layout back to revert Server!
+                        lang_guard.mark_remote_applied(seq, actual_lang);
                         if let Ok(mut s) = state.lock() {
-                            s.local_active_lang = get_active_lang_id();
+                            s.local_active_lang = actual_lang;
                             if let Some(p) = s.peers.first_mut() {
                                 p.active_lang = lang_id;
                             }
@@ -373,10 +380,9 @@ fn run_client_session(
                             s.push_log(
                                 if ok { LogLevel::Info } else { LogLevel::Warn },
                                 format!(
-                                    "Language synced from '{}' -> {} (0x{:04X})",
+                                    "Language synced from '{}' -> {}",
                                     source,
                                     layout_short_code(lang_id),
-                                    lang_id
                                 ),
                             );
                         }
