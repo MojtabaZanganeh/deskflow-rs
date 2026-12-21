@@ -4,6 +4,7 @@ pub mod events;
 pub mod language;
 pub mod server;
 pub mod startup;
+pub mod updater;
 pub mod win_input;
 
 pub use events::{

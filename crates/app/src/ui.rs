@@ -1,3 +1,6 @@
+use std::sync::{Arc, Mutex};
+
+use deskflow_rs_core::updater::{self, ReleaseInfo, UpdateCheckOutcome};
 use deskflow_rs_core::{
     layout_display_name, layout_short_code, startup, EngineCommand, EngineHandle, EngineSnapshot,
     LogLevel, RunState,
@@ -51,6 +54,17 @@ enum LogFilter {
     Error,
 }
 
+#[derive(Debug, Clone)]
+enum UpdateUiState {
+    Idle,
+    Checking,
+    UpToDate(String),
+    Available(ReleaseInfo),
+    Installing,
+    ReadyToRestartForInstall,
+    Error(String),
+}
+
 pub struct DeskflowApp {
     config: AppConfig,
     engine: EngineHandle,
@@ -63,6 +77,7 @@ pub struct DeskflowApp {
     auto_scroll_logs: bool,
     save_toast: Option<(String, f64)>,
     restarting_until: Option<f64>,
+    update_state: Arc<Mutex<UpdateUiState>>,
 }
 
 impl DeskflowApp {
@@ -77,7 +92,9 @@ impl DeskflowApp {
             engine.start(config.clone());
         }
 
-        Self {
+        let update_state = Arc::new(Mutex::new(UpdateUiState::Idle));
+
+        let mut app = Self {
             config,
             engine,
             tray,
@@ -89,7 +106,69 @@ impl DeskflowApp {
             auto_scroll_logs: true,
             save_toast: None,
             restarting_until: None,
+            update_state,
+        };
+
+        if app.config.auto_check_updates {
+            app.start_update_check(None);
         }
+
+        app
+    }
+
+    fn start_update_check(&mut self, ctx: Option<egui::Context>) {
+        if let Ok(mut st) = self.update_state.lock() {
+            if matches!(*st, UpdateUiState::Checking | UpdateUiState::Installing) {
+                return;
+            }
+            *st = UpdateUiState::Checking;
+        }
+        let repo = self.config.github_repo.clone();
+        let current = env!("CARGO_PKG_VERSION").to_string();
+        let state = Arc::clone(&self.update_state);
+
+        std::thread::Builder::new()
+            .name("deskflow-rs-update-check".to_string())
+            .spawn(move || {
+                let next = match updater::check_latest_release(&repo, &current) {
+                    Ok(UpdateCheckOutcome::UpToDate { latest, .. }) => {
+                        UpdateUiState::UpToDate(latest)
+                    }
+                    Ok(UpdateCheckOutcome::UpdateAvailable(info)) => {
+                        UpdateUiState::Available(info)
+                    }
+                    Err(err) => UpdateUiState::Error(err),
+                };
+                if let Ok(mut st) = state.lock() {
+                    *st = next;
+                }
+                if let Some(c) = ctx {
+                    c.request_repaint();
+                }
+            })
+            .ok();
+    }
+
+    fn start_update_install(&mut self, info: ReleaseInfo, ctx: egui::Context) {
+        if let Ok(mut st) = self.update_state.lock() {
+            *st = UpdateUiState::Installing;
+        }
+        let state = Arc::clone(&self.update_state);
+        self.save_toast = Some(("Downloading update...".to_string(), ctx.input(|i| i.time) + 15.0));
+
+        std::thread::Builder::new()
+            .name("deskflow-rs-update-install".to_string())
+            .spawn(move || {
+                let next = match updater::download_and_launch_update(&info) {
+                    Ok(_) => UpdateUiState::ReadyToRestartForInstall,
+                    Err(err) => UpdateUiState::Error(err),
+                };
+                if let Ok(mut st) = state.lock() {
+                    *st = next;
+                }
+                ctx.request_repaint();
+            })
+            .ok();
     }
 
     fn apply_startup_setting(&mut self, ctx: &egui::Context) {
@@ -185,6 +264,19 @@ impl eframe::App for DeskflowApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
 
+        // When the silent installer finishes launching, exit cleanly so files can be replaced.
+        let should_exit_for_update = self
+            .update_state
+            .lock()
+            .map(|st| matches!(*st, UpdateUiState::ReadyToRestartForInstall))
+            .unwrap_or(false);
+        if should_exit_for_update {
+            self.allow_quit = true;
+            self.engine.stop();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+
         let now = ctx.input(|i| i.time);
 
         // Complete visual restart transition after brief stop pause
@@ -221,7 +313,15 @@ impl eframe::App for DeskflowApp {
             }
         }
 
-        if self.engine.is_running() || snap.run_state.is_active() || self.restarting_until.is_some()
+        let is_updating = self
+            .update_state
+            .lock()
+            .map(|st| matches!(*st, UpdateUiState::Checking | UpdateUiState::Installing))
+            .unwrap_or(false);
+        if self.engine.is_running()
+            || snap.run_state.is_active()
+            || self.restarting_until.is_some()
+            || is_updating
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(60));
         }
@@ -284,7 +384,7 @@ impl DeskflowApp {
                         .color(Palette::TEXT_PRIMARY),
                 );
                 ui.label(
-                    RichText::new("v0.1")
+                    RichText::new(concat!("v", env!("CARGO_PKG_VERSION")))
                         .size(11.0)
                         .color(Palette::TEXT_MUTED),
                 );
@@ -1192,6 +1292,108 @@ impl DeskflowApp {
                         .suffix(" ms"),
                 );
             });
+        });
+
+        ui.add_space(14.0);
+
+        let update_snapshot = self
+            .update_state
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or(UpdateUiState::Idle);
+        let current_ver = env!("CARGO_PKG_VERSION");
+
+        card_accent(ui, Palette::CYAN, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Software Updates")
+                        .size(14.5)
+                        .strong()
+                        .color(Palette::TEXT_PRIMARY),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    compact_badge(ui, &format!("v{}", current_ver), Palette::VIOLET);
+                });
+            });
+            ui.add_space(8.0);
+
+            setting_toggle_row(
+                ui,
+                "Automatically check for updates on launch",
+                "Checks GitHub Releases in the background when Deskflow RS starts.",
+                &mut self.config.auto_check_updates,
+            );
+
+            ui.add_space(4.0);
+            ui.horizontal(|ui| match &update_snapshot {
+                UpdateUiState::Idle => {
+                    if secondary_button(
+                        ui,
+                        "Check for Updates",
+                        Palette::CYAN,
+                        Vec2::new(146.0, 34.0),
+                    )
+                    .clicked()
+                    {
+                        self.start_update_check(Some(ctx.clone()));
+                    }
+                }
+                UpdateUiState::Checking => {
+                    status_pill(ui, "Checking...", Palette::AMBER, 0.5);
+                }
+                UpdateUiState::UpToDate(latest) => {
+                    status_pill(ui, &format!("Up to date (v{})", latest), Palette::EMERALD, -1.0);
+                    if secondary_button(ui, "Check Again", Palette::CYAN, Vec2::new(112.0, 32.0))
+                        .clicked()
+                    {
+                        self.start_update_check(Some(ctx.clone()));
+                    }
+                }
+                UpdateUiState::Available(info) => {
+                    status_pill(
+                        ui,
+                        &format!("v{} available", info.version),
+                        Palette::EMERALD,
+                        0.4,
+                    );
+                    if primary_button(
+                        ui,
+                        &format!("Download & Install v{}", info.version),
+                        Palette::EMERALD,
+                        Vec2::new(210.0, 34.0),
+                    )
+                    .clicked()
+                    {
+                        self.start_update_install(info.clone(), ctx.clone());
+                    }
+                }
+                UpdateUiState::Installing => {
+                    status_pill(ui, "Downloading & Installing...", Palette::CYAN, 0.5);
+                }
+                UpdateUiState::ReadyToRestartForInstall => {
+                    status_pill(ui, "Launching installer...", Palette::EMERALD, 0.5);
+                }
+                UpdateUiState::Error(err) => {
+                    status_pill(ui, "Check failed", Palette::ROSE, -1.0);
+                    if secondary_button(ui, "Retry", Palette::CYAN, Vec2::new(82.0, 32.0)).clicked()
+                    {
+                        self.start_update_check(Some(ctx.clone()));
+                    }
+                    ui.label(RichText::new(err).size(11.0).color(Palette::TEXT_MUTED));
+                }
+            });
+
+            if let UpdateUiState::Available(info) = &update_snapshot {
+                if !info.notes.trim().is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(&info.notes)
+                            .size(11.5)
+                            .color(Palette::TEXT_SECONDARY),
+                    );
+                }
+            }
         });
 
         ui.add_space(14.0);

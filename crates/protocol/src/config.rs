@@ -72,6 +72,10 @@ fn default_mouse_speed() -> f32 {
     1.0
 }
 
+fn default_github_repo() -> String {
+    "MojtabaZanganeh/deskflow-rs".to_string()
+}
+
 /// Persistent user configuration for Deskflow RS.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -109,6 +113,12 @@ pub struct AppConfig {
     /// Mouse cursor speed multiplier applied when controlling a client screen (`0.25..=3.0`).
     #[serde(default = "default_mouse_speed")]
     pub client_mouse_speed: f32,
+    /// Automatically check GitHub Releases for updates when the app launches.
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    /// GitHub repository (`owner/repo`) queried for release updates.
+    #[serde(default = "default_github_repo")]
+    pub github_repo: String,
     /// Screen layout graph used by the Server for edge switching and the topology canvas.
     pub layout: ScreenLayout,
 }
@@ -140,6 +150,8 @@ impl Default for AppConfig {
             start_minimized: false,
             minimize_to_tray: true,
             client_mouse_speed: 1.0,
+            auto_check_updates: true,
+            github_repo: default_github_repo(),
             layout: ScreenLayout::default_pair(&host, "CLIENT-PC"),
         }
     }
