@@ -18,9 +18,9 @@ use crate::language::{
     layout_short_code, next_language_id, LanguageGuard,
 };
 use crate::win_input::{
-    hide_cursor_to_corner, inject_key, inject_mouse_abs, inject_mouse_button, inject_mouse_rel,
-    inject_mouse_wheel, release_all_keys, start_hooks, virtual_screen_bounds, HookMode,
-    RawInputEvent,
+    attach_input_desktop, hide_cursor_to_corner, inject_key, inject_mouse_abs, inject_mouse_button,
+    inject_mouse_rel, inject_mouse_wheel, input_desktop_name, release_all_keys, start_hooks,
+    virtual_screen_bounds, HookHandle, HookMode, RawInputEvent,
 };
 
 pub fn run_client(
@@ -33,7 +33,7 @@ pub fn run_client(
     let capturing = Arc::new(AtomicBool::new(false));
     // Passive hook on client NEVER blocks local keys — it watches Alt+Shift chords
     // so pressing Alt+Shift physically on the client updates the server too!
-    let mut hooks = start_hooks(HookMode::ClientPassive, raw_tx, capturing);
+    let mut hooks = start_hooks(HookMode::ClientPassive, raw_tx.clone(), capturing);
 
     let mut attempt = 0u32;
 
@@ -76,7 +76,17 @@ pub fn run_client(
         };
 
         attempt = 0;
-        let _ = run_client_session(stream, &target, &config, &state, &stop_flag, &cmd_rx, &raw_rx);
+        let _ = run_client_session(
+            stream,
+            &target,
+            &config,
+            &state,
+            &stop_flag,
+            &cmd_rx,
+            &raw_rx,
+            &raw_tx,
+            &mut hooks,
+        );
 
         release_all_keys();
         if let Ok(mut s) = state.lock() {
@@ -104,6 +114,8 @@ fn run_client_session(
     stop_flag: &Arc<AtomicBool>,
     cmd_rx: &Receiver<EngineCommand>,
     raw_rx: &Receiver<RawInputEvent>,
+    raw_tx: &mpsc::Sender<RawInputEvent>,
+    hooks: &mut HookHandle,
 ) -> bool {
     let bounds = virtual_screen_bounds();
     let local_langs: Vec<u16> = get_installed_languages()
@@ -244,6 +256,10 @@ fn run_client_session(
     let mut last_clip_poll = Instant::now();
     let mut last_clip_seq = clipboard::sequence_number();
     let mut clip_msg_seq: u64 = 1;
+    let mut current_desktop = input_desktop_name();
+    let mut last_desktop_poll = Instant::now();
+    // Dedicated injection thread? Track desktop cleanly on this loop so SendInput hits Winlogon/UAC too
+    attach_input_desktop();
 
     while !stop_flag.load(Ordering::SeqCst) && net_alive.load(Ordering::SeqCst) {
         // 1. Handle GUI commands
@@ -506,6 +522,19 @@ fn run_client_session(
                         }
                     }
                 }
+            }
+        }
+
+        // 6. Seamlessly follow Windows desktop switches (Winlogon pre-login / Lock Screen / UAC <-> Default)
+        if last_desktop_poll.elapsed() >= Duration::from_millis(350) {
+            last_desktop_poll = Instant::now();
+            let active_desk = input_desktop_name();
+            if !active_desk.is_empty() && active_desk != current_desktop {
+                current_desktop = active_desk;
+                attach_input_desktop();
+                hooks.stop();
+                let cap_dummy = Arc::new(AtomicBool::new(false));
+                *hooks = start_hooks(HookMode::ClientPassive, raw_tx.clone(), cap_dummy);
             }
         }
 

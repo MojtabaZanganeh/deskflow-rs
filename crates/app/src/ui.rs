@@ -1,5 +1,6 @@
 use std::sync::{Arc, Mutex};
 
+use deskflow_rs_core::service_ctl::{self, ServiceStatus};
 use deskflow_rs_core::updater::{self, ReleaseInfo, UpdateCheckOutcome};
 use deskflow_rs_core::{
     layout_display_name, layout_short_code, startup, EngineCommand, EngineHandle, EngineSnapshot,
@@ -78,6 +79,8 @@ pub struct DeskflowApp {
     save_toast: Option<(String, f64)>,
     restarting_until: Option<f64>,
     update_state: Arc<Mutex<UpdateUiState>>,
+    service_status: ServiceStatus,
+    last_service_poll: f64,
 }
 
 impl DeskflowApp {
@@ -86,9 +89,11 @@ impl DeskflowApp {
         config.launch_at_startup = startup::is_startup_enabled();
         let port_text = config.port.to_string();
         let mut engine = EngineHandle::new();
+        let service_status = service_ctl::query_service_status();
 
-        // Automatically start Server or connect Client on launch, matching Deskflow
-        if config.auto_start_engine {
+        // When the Pre-Login Windows Service is running, it already owns the engine
+        // (working on Login screen, Lock screen, UAC, and Desktop). Avoid port conflicts!
+        if config.auto_start_engine && service_status != ServiceStatus::Running {
             engine.start(config.clone());
         }
 
@@ -107,6 +112,8 @@ impl DeskflowApp {
             save_toast: None,
             restarting_until: None,
             update_state,
+            service_status,
+            last_service_poll: 0.0,
         };
 
         if app.config.auto_check_updates {
@@ -189,18 +196,32 @@ impl DeskflowApp {
         self.save_toast = Some((msg, ctx.input(|i| i.time) + 3.0));
     }
 
+    fn active_config_path(&self) -> std::path::PathBuf {
+        if self.service_status == ServiceStatus::Running {
+            AppConfig::shared_path()
+        } else {
+            AppConfig::default_path()
+        }
+    }
+
     fn save_config(&mut self, ctx: &egui::Context) {
         if let Ok(p) = self.port_text.trim().parse::<u16>() {
             if p > 0 {
                 self.config.port = p;
             }
         }
-        let path = AppConfig::default_path();
+        let path = self.active_config_path();
         let msg = match self.config.save_to(&path) {
-            Ok(()) => "Settings saved".to_string(),
+            Ok(()) => {
+                if self.service_status == ServiceStatus::Running {
+                    "Saved (Service auto-reloading)".to_string()
+                } else {
+                    "Settings saved".to_string()
+                }
+            }
             Err(e) => format!("Save failed: {}", e),
         };
-        self.save_toast = Some((msg, ctx.input(|i| i.time) + 2.5));
+        self.save_toast = Some((msg, ctx.input(|i| i.time) + 2.8));
     }
 
     fn toggle_engine(&mut self) {
@@ -225,7 +246,7 @@ impl DeskflowApp {
                 self.config.port = p;
             }
         }
-        let _ = self.config.save_to(&AppConfig::default_path());
+        let _ = self.config.save_to(&self.active_config_path());
         self.engine.start(self.config.clone());
     }
 }
@@ -278,6 +299,11 @@ impl eframe::App for DeskflowApp {
         }
 
         let now = ctx.input(|i| i.time);
+
+        if now - self.last_service_poll >= 3.0 {
+            self.last_service_poll = now;
+            self.service_status = service_ctl::query_service_status();
+        }
 
         // Complete visual restart transition after brief stop pause
         if let Some(until) = self.restarting_until {
@@ -1170,6 +1196,93 @@ impl DeskflowApp {
     }
 
     fn render_settings(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        card_accent(ui, Palette::EMERALD, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Pre-Login Windows Service")
+                        .size(14.5)
+                        .strong()
+                        .color(Palette::TEXT_PRIMARY),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let color = match self.service_status {
+                        ServiceStatus::Running => Palette::EMERALD,
+                        ServiceStatus::Stopped => Palette::AMBER,
+                        ServiceStatus::NotInstalled => Palette::TEXT_MUTED,
+                    };
+                    status_pill(ui, self.service_status.label(), color, -1.0);
+                });
+            });
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(
+                    "When installed via DeskflowRS-Setup-x64.exe, the background service runs as LocalSystem before login, on the Lock Screen (Win+L), across UAC prompts, and inside elevated Administrator windows.",
+                )
+                .size(11.5)
+                .color(Palette::TEXT_SECONDARY),
+            );
+            ui.add_space(8.0);
+            ui.horizontal(|ui| match self.service_status {
+                ServiceStatus::Running => {
+                    if secondary_button(
+                        ui,
+                        "Restart Service",
+                        Palette::CYAN,
+                        Vec2::new(128.0, 32.0),
+                    )
+                    .clicked()
+                    {
+                        let _ = self.config.save_to(&AppConfig::shared_path());
+                        let msg = match service_ctl::restart_service() {
+                            Ok(()) => "Service restarted".to_string(),
+                            Err(e) => e,
+                        };
+                        self.service_status = service_ctl::query_service_status();
+                        self.save_toast = Some((msg, ctx.input(|i| i.time) + 3.0));
+                    }
+                    if secondary_button(ui, "Stop Service", Palette::ROSE, Vec2::new(112.0, 32.0))
+                        .clicked()
+                    {
+                        let msg = match service_ctl::stop_service() {
+                            Ok(()) => "Service stopped".to_string(),
+                            Err(e) => e,
+                        };
+                        self.service_status = service_ctl::query_service_status();
+                        self.save_toast = Some((msg, ctx.input(|i| i.time) + 3.0));
+                    }
+                }
+                ServiceStatus::Stopped => {
+                    if primary_button(
+                        ui,
+                        "Start Service",
+                        Palette::EMERALD,
+                        Vec2::new(124.0, 32.0),
+                    )
+                    .clicked()
+                    {
+                        let _ = self.config.save_to(&AppConfig::shared_path());
+                        self.engine.stop();
+                        let msg = match service_ctl::start_service() {
+                            Ok(()) => "Service started".to_string(),
+                            Err(e) => e,
+                        };
+                        self.service_status = service_ctl::query_service_status();
+                        self.save_toast = Some((msg, ctx.input(|i| i.time) + 3.0));
+                    }
+                }
+                ServiceStatus::NotInstalled => {
+                    ui.label(
+                        RichText::new("Run DeskflowRS-Setup-x64.exe as Administrator to enable pre-login service mode.")
+                            .size(11.5)
+                            .color(Palette::AMBER),
+                    );
+                }
+            });
+        });
+
+        ui.add_space(14.0);
+
         card_accent(ui, Palette::VIOLET, |ui| {
             ui.set_width(ui.available_width());
             ui.label(

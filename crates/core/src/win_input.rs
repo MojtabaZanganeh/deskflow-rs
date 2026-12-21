@@ -105,6 +105,10 @@ mod platform {
     use deskflow_rs_protocol::MouseBtn;
     use windows_sys::Win32::Foundation::{LPARAM, LRESULT, POINT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::StationsAndDesktops::{
+        CloseDesktop, GetUserObjectInformationW, OpenInputDesktop, SetThreadDesktop,
+        DF_ALLOWOTHERACCOUNTHOOK, UOI_NAME,
+    };
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::Input::{
         GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE,
@@ -200,6 +204,61 @@ mod platform {
         }
     }
 
+    /// Returns the name of the currently active input desktop (e.g., `"Default"` or `"Winlogon"`).
+    pub fn input_desktop_name() -> String {
+        const DESKTOP_READOBJECTS: u32 = 0x0001;
+        unsafe {
+            let hdesk = OpenInputDesktop(DF_ALLOWOTHERACCOUNTHOOK, 0, DESKTOP_READOBJECTS);
+            if hdesk.is_null() {
+                return String::new();
+            }
+            let mut buf = [0u16; 128];
+            let mut needed = 0u32;
+            let ok = GetUserObjectInformationW(
+                hdesk as _,
+                UOI_NAME,
+                buf.as_mut_ptr() as _,
+                (buf.len() * std::mem::size_of::<u16>()) as u32,
+                &mut needed,
+            );
+            CloseDesktop(hdesk);
+            if ok == 0 {
+                return String::new();
+            }
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            String::from_utf16_lossy(&buf[..len])
+        }
+    }
+
+    /// Attaches the calling thread to the currently active input desktop (`Default` or `Winlogon`).
+    /// Must be called on a thread that does not yet own any windows or hooks.
+    pub fn attach_input_desktop() -> bool {
+        const GENERIC_ALL_ACCESS: u32 = 0x1000_0000;
+        const DESKTOP_HOOKCONTROL: u32 = 0x0008;
+        const DESKTOP_CREATEWINDOW: u32 = 0x0002;
+        const DESKTOP_WRITEOBJECTS: u32 = 0x0080;
+        const DESKTOP_READOBJECTS: u32 = 0x0001;
+        let access = GENERIC_ALL_ACCESS
+            | DESKTOP_HOOKCONTROL
+            | DESKTOP_CREATEWINDOW
+            | DESKTOP_WRITEOBJECTS
+            | DESKTOP_READOBJECTS;
+
+        unsafe {
+            let mut hdesk = OpenInputDesktop(DF_ALLOWOTHERACCOUNTHOOK, 1, access);
+            if hdesk.is_null() {
+                hdesk = OpenInputDesktop(0, 1, 0x01FF); // DESKTOP_ALL fallback
+            }
+            if hdesk.is_null() {
+                return false;
+            }
+            let ok = SetThreadDesktop(hdesk) != 0;
+            // CloseDesktop does not detach the thread; Windows keeps the desktop ref while active
+            CloseDesktop(hdesk);
+            ok
+        }
+    }
+
     pub fn set_park_point(x: i32, y: i32) {
         PARK_X.store(x, Ordering::SeqCst);
         PARK_Y.store(y, Ordering::SeqCst);
@@ -275,6 +334,10 @@ mod platform {
         let join = thread::Builder::new()
             .name("deskflow-rs-winhook".to_string())
             .spawn(move || unsafe {
+                // Attach to the active input desktop (Winlogon pre-login / Lock Screen / UAC / Default)
+                // BEFORE creating hooks or message windows so SetThreadDesktop succeeds.
+                attach_input_desktop();
+
                 let tid = GetCurrentThreadId();
                 let _ = tid_tx.send(tid);
 
@@ -762,6 +825,12 @@ mod platform {
     }
     pub fn set_cursor_pos(_x: i32, _y: i32) {}
     pub fn set_park_point(_x: i32, _y: i32) {}
+    pub fn input_desktop_name() -> String {
+        String::new()
+    }
+    pub fn attach_input_desktop() -> bool {
+        false
+    }
     pub fn hide_cursor_to_corner() -> (i32, i32) {
         (0, 0)
     }
@@ -787,7 +856,8 @@ mod platform {
 }
 
 pub use platform::{
-    get_cursor_pos, hide_cursor_to_corner, inject_key, inject_mouse_abs, inject_mouse_button,
-    inject_mouse_rel, inject_mouse_wheel, primary_screen_bounds, release_all_keys, set_cursor_pos,
-    set_park_point, start_hooks, stop_hook_thread, sync_capture_flag, virtual_screen_bounds,
+    attach_input_desktop, get_cursor_pos, hide_cursor_to_corner, inject_key, inject_mouse_abs,
+    inject_mouse_button, inject_mouse_rel, inject_mouse_wheel, input_desktop_name,
+    primary_screen_bounds, release_all_keys, set_cursor_pos, set_park_point, start_hooks,
+    stop_hook_thread, sync_capture_flag, virtual_screen_bounds,
 };

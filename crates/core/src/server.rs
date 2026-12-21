@@ -20,8 +20,8 @@ use crate::language::{
     layout_short_code, next_language_id, LanguageGuard,
 };
 use crate::win_input::{
-    get_cursor_pos, hide_cursor_to_corner, set_cursor_pos, set_park_point, start_hooks,
-    sync_capture_flag, virtual_screen_bounds, HookMode, RawInputEvent,
+    get_cursor_pos, hide_cursor_to_corner, input_desktop_name, set_cursor_pos, set_park_point,
+    start_hooks, sync_capture_flag, virtual_screen_bounds, HookMode, RawInputEvent,
 };
 
 struct ConnectedClient {
@@ -125,7 +125,7 @@ pub fn run_server(
 
     let (raw_tx, raw_rx) = mpsc::channel::<RawInputEvent>();
     let capturing = Arc::new(AtomicBool::new(false));
-    let mut hooks = start_hooks(HookMode::Server, raw_tx, Arc::clone(&capturing));
+    let mut hooks = start_hooks(HookMode::Server, raw_tx.clone(), Arc::clone(&capturing));
 
     let (client_tx, client_rx) = mpsc::channel::<ClientEvent>();
     let mut next_client_id: u64 = 1;
@@ -142,6 +142,8 @@ pub fn run_server(
     let mut last_clip_seq = clipboard::sequence_number();
     let mut clip_msg_seq: u64 = 1;
     let mut edge_cooldown_until = Instant::now();
+    let mut current_desktop = input_desktop_name();
+    let mut last_desktop_poll = Instant::now();
 
     while !stop_flag.load(Ordering::SeqCst) {
         // 1. Accept incoming client connections
@@ -844,6 +846,27 @@ pub fn run_server(
             let ping = Message::KeepAlive { ts_ms: now_ms() };
             for client in clients.values() {
                 client.send(&ping);
+            }
+        }
+
+        // 9. Seamlessly re-attach hooks when Windows switches desktop (Winlogon <-> Default / UAC)
+        if last_desktop_poll.elapsed() >= Duration::from_millis(350) {
+            last_desktop_poll = Instant::now();
+            let active_desk = input_desktop_name();
+            if !active_desk.is_empty() && active_desk != current_desktop {
+                current_desktop = active_desk.clone();
+                let was_capturing = capturing.load(Ordering::SeqCst);
+                hooks.stop();
+                hooks = start_hooks(HookMode::Server, raw_tx.clone(), Arc::clone(&capturing));
+                if was_capturing {
+                    capturing.store(true, Ordering::SeqCst);
+                    sync_capture_flag(true);
+                }
+                log(
+                    &state,
+                    LogLevel::Info,
+                    format!("Switched input desktop -> '{}'", active_desk),
+                );
             }
         }
 

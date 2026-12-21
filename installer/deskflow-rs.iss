@@ -1,5 +1,5 @@
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.0"
+  #define MyAppVersion "0.3.0"
 #endif
 
 [Setup]
@@ -10,10 +10,10 @@ AppPublisher=MojtabaZanganeh
 AppPublisherURL=https://github.com/MojtabaZanganeh/deskflow-rs
 AppSupportURL=https://github.com/MojtabaZanganeh/deskflow-rs/releases
 AppUpdatesURL=https://github.com/MojtabaZanganeh/deskflow-rs/releases
-DefaultDirName={localappdata}\Programs\DeskflowRS
+DefaultDirName={autopf}\DeskflowRS
 DefaultGroupName=Deskflow RS
 DisableProgramGroupPage=yes
-PrivilegesRequired=lowest
+PrivilegesRequired=admin
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir=..\dist
@@ -30,10 +30,12 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Additional shortcuts:"; Flags: unchecked
-Name: "startupicon"; Description: "Launch Deskflow RS automatically when Windows starts"; GroupDescription: "Startup:"
+Name: "installservice"; Description: "Install Pre-Login Windows Service (active before login, Lock Screen & UAC)"; GroupDescription: "Windows Service (Recommended):"
+Name: "startupicon"; Description: "Launch Deskflow RS tray UI automatically after Windows login"; GroupDescription: "Startup:"
 
 [Files]
 Source: "..\target\release\deskflow-rs.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\target\release\deskflow-rs-service.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
@@ -44,8 +46,25 @@ Name: "{autodesktop}\Deskflow RS"; Filename: "{app}\deskflow-rs.exe"; Tasks: des
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "DeskflowRS"; ValueData: """{app}\deskflow-rs.exe"" --minimized"; Flags: uninsdeletevalue; Tasks: startupicon
 
 [Run]
+; Allow TCP port 24810 through Windows Firewall
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Deskflow RS"""; Flags: runhidden
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""Deskflow RS"" dir=in action=allow protocol=TCP localport=24810"; Flags: runhidden
+; Stop/remove any older service instance before registering the updated binary
+Filename: "{sys}\sc.exe"; Parameters: "stop DeskflowRSService"; Flags: runhidden; Tasks: installservice
+Filename: "{sys}\sc.exe"; Parameters: "delete DeskflowRSService"; Flags: runhidden; Tasks: installservice
+; Install LocalSystem Windows Service for pre-login Winlogon + Lock Screen + UAC support
+Filename: "{sys}\sc.exe"; Parameters: "create DeskflowRSService binPath= ""{app}\deskflow-rs-service.exe"" start= auto DisplayName= ""Deskflow RS Service"""; Flags: runhidden; Tasks: installservice
+Filename: "{sys}\sc.exe"; Parameters: "description DeskflowRSService ""Deskflow RS pre-login input sharing and bidirectional language sync service"""; Flags: runhidden; Tasks: installservice
+Filename: "{sys}\sc.exe"; Parameters: "failure DeskflowRSService reset= 60 actions= restart/2000/restart/2000/restart/5000"; Flags: runhidden; Tasks: installservice
+Filename: "{sys}\sc.exe"; Parameters: "start DeskflowRSService"; Flags: runhidden; Tasks: installservice
+; Launch GUI after install
 Filename: "{app}\deskflow-rs.exe"; Description: "Launch Deskflow RS"; Flags: nowait postinstall skipifsilent
 Filename: "{app}\deskflow-rs.exe"; Parameters: "--minimized"; Flags: nowait; Check: WizardSilent
 
+[UninstallRun]
+Filename: "{sys}\sc.exe"; Parameters: "stop DeskflowRSService"; Flags: runhidden
+Filename: "{sys}\sc.exe"; Parameters: "delete DeskflowRSService"; Flags: runhidden
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Deskflow RS"""; Flags: runhidden
+
 [UninstallDelete]
-Type: filesandordirs; Name: "{localappdata}\Programs\DeskflowRS"
+Type: filesandordirs; Name: "{autopf}\DeskflowRS"

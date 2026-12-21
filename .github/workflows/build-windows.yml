@@ -41,8 +41,8 @@ jobs:
       - name: Run unit tests
         run: cargo test --workspace --verbose
 
-      - name: Build release binary
-        run: cargo build --release --bin deskflow-rs
+      - name: Build release binaries
+        run: cargo build --release --workspace
 
       - name: Install Inno Setup 6 (if not preinstalled)
         shell: pwsh
@@ -61,7 +61,8 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DMyAppVersion=${{ steps.ver.outputs.version }}" "installer\deskflow-rs.iss"
           Copy-Item "target\release\deskflow-rs.exe" "dist\deskflow-rs.exe" -Force
-          Compress-Archive -Path "dist\deskflow-rs.exe","README.md" -DestinationPath "dist\deskflow-rs-windows-x64.zip" -Force
+          Copy-Item "target\release\deskflow-rs-service.exe" "dist\deskflow-rs-service.exe" -Force
+          Compress-Archive -Path "dist\deskflow-rs.exe","dist\deskflow-rs-service.exe","README.md" -DestinationPath "dist\deskflow-rs-windows-x64.zip" -Force
           Get-ChildItem "dist" | Select-Object Name, Length
 
       - name: Upload Windows Release artifacts
@@ -71,6 +72,7 @@ jobs:
           path: |
             dist/DeskflowRS-Setup-x64.exe
             dist/deskflow-rs.exe
+            dist/deskflow-rs-service.exe
             dist/deskflow-rs-windows-x64.zip
           retention-days: 30
 
@@ -82,4 +84,5 @@ jobs:
           files: |
             dist/DeskflowRS-Setup-x64.exe
             dist/deskflow-rs.exe
+            dist/deskflow-rs-service.exe
             dist/deskflow-rs-windows-x64.zip

@@ -5,13 +5,57 @@ mod topology_ui;
 mod tray;
 mod ui;
 
-use deskflow_rs_core::startup;
+use std::time::{Duration, SystemTime};
+
+use deskflow_rs_core::{service_ctl, startup, EngineHandle};
 use deskflow_rs_protocol::AppConfig;
 use tray::{TrayHandle, WINDOW_TITLE};
 use ui::DeskflowApp;
 
+/// Headless background engine launched by `deskflow-rs-service.exe` inside the
+/// active console session (works on pre-login Winlogon, Lock Screen, UAC, and Default desktop).
+fn run_service_agent() {
+    let cfg_path = AppConfig::shared_path();
+    let read_mtime = || -> Option<SystemTime> {
+        std::fs::metadata(&cfg_path)
+            .and_then(|m| m.modified())
+            .ok()
+    };
+
+    // Ensure shared config exists with sane defaults (migrate from user config if needed)
+    if !cfg_path.exists() {
+        let fallback = AppConfig::load_from(&AppConfig::user_path());
+        let _ = fallback.save_to(&cfg_path);
+    }
+
+    let mut last_mtime = read_mtime();
+    let mut config = AppConfig::load_from(&cfg_path);
+    let mut engine = EngineHandle::new();
+    engine.start(config.clone());
+
+    loop {
+        std::thread::sleep(Duration::from_millis(1000));
+        let now_mtime = read_mtime();
+        if now_mtime != last_mtime {
+            last_mtime = now_mtime;
+            let new_cfg = AppConfig::load_from(&cfg_path);
+            config = new_cfg;
+            engine.stop();
+            engine.start(config.clone());
+        }
+    }
+}
+
 fn main() -> eframe::Result<()> {
-    // Enforce single running instance (prevents duplicate keyboard/mouse hooks)
+    let args: Vec<String> = std::env::args().collect();
+
+    // Headless Pre-Login Service Agent mode (spawned by DeskflowRSService as LocalSystem)
+    if args.iter().any(|a| a == "--service-agent") {
+        run_service_agent();
+        return Ok(());
+    }
+
+    // Enforce single running GUI instance
     let _single_instance = match startup::acquire_single_instance() {
         Some(guard) => guard,
         None => {
@@ -20,8 +64,13 @@ fn main() -> eframe::Result<()> {
         }
     };
 
-    let launched_minimized = std::env::args().any(|a| a == "--minimized" || a == "-m");
-    let config = AppConfig::load_from(&AppConfig::default_path());
+    let launched_minimized = args.iter().any(|a| a == "--minimized" || a == "-m");
+    let cfg_path = if service_ctl::is_service_running() {
+        AppConfig::shared_path()
+    } else {
+        AppConfig::default_path()
+    };
+    let config = AppConfig::load_from(&cfg_path);
     let start_hidden = launched_minimized || config.start_minimized;
 
     let icon = egui::IconData {

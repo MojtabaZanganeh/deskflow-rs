@@ -158,12 +158,32 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
-    /// Returns the default config file path under `%APPDATA%\DeskflowRS\config.json`.
-    pub fn default_path() -> PathBuf {
+    /// System-wide shared config path used by the Pre-Login Windows Service (`%PROGRAMDATA%\DeskflowRS\config.json`).
+    pub fn shared_path() -> PathBuf {
+        if let Ok(pd) = std::env::var("PROGRAMDATA") {
+            PathBuf::from(pd).join("DeskflowRS").join("config.json")
+        } else {
+            PathBuf::from(r"C:\ProgramData\DeskflowRS\config.json")
+        }
+    }
+
+    /// Per-user config path under `%APPDATA%\DeskflowRS\config.json`.
+    pub fn user_path() -> PathBuf {
         if let Ok(appdata) = std::env::var("APPDATA") {
             PathBuf::from(appdata).join("DeskflowRS").join("config.json")
         } else {
             PathBuf::from("deskflow-rs-config.json")
+        }
+    }
+
+    /// Returns the active config path: prefers `%PROGRAMDATA%\DeskflowRS\config.json` when
+    /// it exists (service mode), otherwise uses the per-user `%APPDATA%` path.
+    pub fn default_path() -> PathBuf {
+        let shared = Self::shared_path();
+        if shared.exists() {
+            shared
+        } else {
+            Self::user_path()
         }
     }
 

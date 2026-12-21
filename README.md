@@ -16,7 +16,7 @@
 - **True Invisible Inactive Cursor:** Moving the mouse from Server to Client completely hides the Server cursor off-screen; returning from Client to Server hides the Client cursor off-screen.
 - **Client Mouse Speed Slider:** Live sensitivity slider (`0.25x` – `3.00x`) in **Settings**.
 - **Startup & System Tray:** Optional launch at Windows login (`HKCU\...\Run` with `--minimized`), auto-start Server/Client on launch, close-to-tray, single-instance guard, and custom brand icon.
-- **Windows Installer (`DeskflowRS-Setup-x64.exe`):** Per-user Inno Setup installer (no admin required) with Start Menu shortcut, optional Desktop shortcut & Startup entry, and proper Uninstall entry.
+- **Windows Installer (`DeskflowRS-Setup-x64.exe`):** Installs both `deskflow-rs.exe` and `deskflow-rs-service.exe` to `Program Files\DeskflowRS`, registers the **Pre-Login Windows Service (`DeskflowRSService`)** so input sharing and `Alt+Shift` language sync work **before login, on the Lock Screen (`Win+L`), across UAC prompts, and inside elevated Admin windows**, and opens TCP port `24810` in Windows Firewall automatically.
 - **Automatic Updates:** Built-in GitHub Releases checker & silent installer updater in **Settings → Software Updates**.
 - **UTF-8 Clipboard Sync:** Bidirectional text sync (Persian, English, full Unicode).
 
