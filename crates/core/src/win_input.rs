@@ -125,13 +125,14 @@ mod platform {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
         GetCursorPos, GetMessageW, GetSystemMetrics, PostThreadMessageW, RegisterClassW,
-        SetCursorPos, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HHOOK,
-        HWND_MESSAGE, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, LLMHF_INJECTED, MSG,
-        MSLLHOOKSTRUCT, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
-        SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_INPUT, WM_KEYDOWN,
-        WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
-        WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN,
-        WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, XBUTTON1, XBUTTON2,
+        SetCursorPos, SetProcessDPIAware, SetWindowsHookExW, TranslateMessage,
+        UnhookWindowsHookEx, HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED,
+        LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
+        SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WH_KEYBOARD_LL, WH_MOUSE_LL,
+        WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+        WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN,
+        WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW,
+        XBUTTON1, XBUTTON2,
     };
 
     use super::{HookHandle, HookMode, RawInputEvent, ScreenBounds};
@@ -159,6 +160,15 @@ mod platform {
     static PARK_X: AtomicI32 = AtomicI32::new(500);
     static PARK_Y: AtomicI32 = AtomicI32::new(500);
     static HOOK_ACTIVE_COUNT: AtomicU32 = AtomicU32::new(0);
+
+    /// Enables physical-pixel DPI awareness so `GetSystemMetrics`, `GetCursorPos`,
+    /// `SetCursorPos`, and `WH_MOUSE_LL` (`MSLLHOOKSTRUCT.pt`) all share exact physical coordinates
+    /// even when Windows display scaling is set to 125% / 150% / 175%.
+    pub fn ensure_dpi_aware() {
+        unsafe {
+            SetProcessDPIAware();
+        }
+    }
 
     pub fn primary_screen_bounds() -> ScreenBounds {
         unsafe {
@@ -814,6 +824,15 @@ mod platform {
 
     use super::{HookHandle, HookMode, RawInputEvent, ScreenBounds};
 
+    /// Enables physical-pixel DPI awareness so `GetSystemMetrics`, `GetCursorPos`,
+    /// `SetCursorPos`, and `WH_MOUSE_LL` (`MSLLHOOKSTRUCT.pt`) all share exact physical coordinates
+    /// even when Windows display scaling is set to 125% / 150% / 175%.
+    pub fn ensure_dpi_aware() {
+        unsafe {
+            SetProcessDPIAware();
+        }
+    }
+
     pub fn primary_screen_bounds() -> ScreenBounds {
         ScreenBounds::default()
     }
@@ -856,8 +875,8 @@ mod platform {
 }
 
 pub use platform::{
-    attach_input_desktop, get_cursor_pos, hide_cursor_to_corner, inject_key, inject_mouse_abs,
-    inject_mouse_button, inject_mouse_rel, inject_mouse_wheel, input_desktop_name,
-    primary_screen_bounds, release_all_keys, set_cursor_pos, set_park_point, start_hooks,
-    stop_hook_thread, sync_capture_flag, virtual_screen_bounds,
+    attach_input_desktop, ensure_dpi_aware, get_cursor_pos, hide_cursor_to_corner, inject_key,
+    inject_mouse_abs, inject_mouse_button, inject_mouse_rel, inject_mouse_wheel,
+    input_desktop_name, primary_screen_bounds, release_all_keys, set_cursor_pos, set_park_point,
+    start_hooks, stop_hook_thread, sync_capture_flag, virtual_screen_bounds,
 };

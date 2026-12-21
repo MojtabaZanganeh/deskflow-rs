@@ -1492,18 +1492,20 @@ impl DeskflowApp {
                         .color(Palette::TEXT_SECONDARY),
                 );
                 ui.add_space(5.0);
-                if styled_slider(
+                let speed_resp = styled_slider(
                     ui,
                     &mut self.config.client_mouse_speed,
                     0.25,
                     3.0,
                     0.05,
                     |v| format!("{:.2}x", v),
-                )
-                .changed()
-                {
+                );
+                if speed_resp.changed() {
                     self.engine
                         .send_command(EngineCommand::SetMouseSpeed(self.config.client_mouse_speed));
+                }
+                if speed_resp.drag_stopped() || speed_resp.clicked() {
+                    let _ = self.config.save_to(&self.active_config_path());
                 }
             });
 

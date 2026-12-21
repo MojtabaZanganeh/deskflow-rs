@@ -15,6 +15,10 @@ use ui::DeskflowApp;
 /// Headless background engine launched by `deskflow-rs-service.exe` inside the
 /// active console session (works on pre-login Winlogon, Lock Screen, UAC, and Default desktop).
 fn run_service_agent() {
+    // CRITICAL: headless service agent has no eframe window, so explicitly enable DPI awareness
+    // to match WH_MOUSE_LL physical coordinates (fixes 125%/150% mid-screen edge jumps & corner hide).
+    deskflow_rs_core::win_input::ensure_dpi_aware();
+
     let cfg_path = AppConfig::shared_path();
     let read_mtime = || -> Option<SystemTime> {
         std::fs::metadata(&cfg_path)
@@ -34,14 +38,28 @@ fn run_service_agent() {
     engine.start(config.clone());
 
     loop {
-        std::thread::sleep(Duration::from_millis(1000));
+        std::thread::sleep(Duration::from_millis(350));
         let now_mtime = read_mtime();
         if now_mtime != last_mtime {
             last_mtime = now_mtime;
             let new_cfg = AppConfig::load_from(&cfg_path);
+            let only_speed_changed = new_cfg.role == config.role
+                && new_cfg.bind_addr == config.bind_addr
+                && new_cfg.server_addr == config.server_addr
+                && new_cfg.port == config.port
+                && new_cfg.screen_name == config.screen_name
+                && new_cfg.language_sync_mode == config.language_sync_mode
+                && (new_cfg.client_mouse_speed - config.client_mouse_speed).abs() > 0.001;
+
             config = new_cfg;
-            engine.stop();
-            engine.start(config.clone());
+            if only_speed_changed {
+                engine.send_command(deskflow_rs_core::EngineCommand::SetMouseSpeed(
+                    config.client_mouse_speed,
+                ));
+            } else {
+                engine.stop();
+                engine.start(config.clone());
+            }
         }
     }
 }

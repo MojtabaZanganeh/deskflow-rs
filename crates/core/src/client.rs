@@ -117,7 +117,10 @@ fn run_client_session(
     raw_tx: &mpsc::Sender<RawInputEvent>,
     hooks: &mut HookHandle,
 ) -> bool {
-    let bounds = virtual_screen_bounds();
+    let bounds = {
+        crate::win_input::ensure_dpi_aware();
+        virtual_screen_bounds()
+    };
     let local_langs: Vec<u16> = get_installed_languages()
         .into_iter()
         .map(|l| l.lang_id)

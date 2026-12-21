@@ -111,6 +111,7 @@ pub fn run_server(
     };
     let _ = listener.set_nonblocking(true);
 
+    crate::win_input::ensure_dpi_aware();
     let bounds = virtual_screen_bounds();
     let mut layout: ScreenLayout = config.layout.clone();
     layout.ensure_server(&config.screen_name, bounds.width, bounds.height);
