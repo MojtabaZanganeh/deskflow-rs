@@ -651,17 +651,15 @@ mod platform {
         PARK_Y.store(y, Ordering::SeqCst);
     }
 
-    /// Moves the cursor to the invisible extreme bottom-right corner of the virtual desktop
-    /// so its graphic (drawn down-right from hotspot `(0,0)`) disappears completely from view.
+    /// Moves the cursor to the invisible right edge of the virtual desktop, safely above the
+    /// taskbar (`Show Desktop` corner button) so its graphic disappears from view without
+    /// triggering Windows Aero Peek or breaking Precision TouchPad wheel routing.
     /// Never modifies global OS cursor resources, so even killing the process leaves Windows intact.
     pub fn hide_cursor_to_corner() -> (i32, i32) {
         let b = virtual_screen_bounds();
         let hx = b.x + b.width - 1;
-        let hy = b.y + b.height - 1;
+        let hy = (b.y + b.height - 90).max(b.y + 40);
         set_cursor_pos(hx, hy);
-        // Also emit an injected absolute move so Windows immediately hides the cursor graphic
-        // off the bottom-right edge (LLMHF_INJECTED ensures mouse_proc ignores it cleanly).
-        let _ = inject_mouse_abs_checked(1.0, 1.0);
         (hx, hy)
     }
 
