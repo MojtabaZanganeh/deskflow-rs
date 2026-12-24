@@ -326,7 +326,7 @@ impl DeskflowApp {
     fn compact_size_for_role(role: AppRole) -> Vec2 {
         match role {
             AppRole::Server => Vec2::new(476.0, 545.0),
-            AppRole::Client => Vec2::new(476.0, 460.0),
+            AppRole::Client => Vec2::new(476.0, 480.0),
         }
     }
 

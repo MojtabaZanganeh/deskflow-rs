@@ -679,101 +679,109 @@ pub fn run_server(
                     }
                 }
                 RawInputEvent::AltShiftTriggered => {
-                    if config.detect_alt_shift_chord
-                        && matches!(
-                            config.language_sync_mode,
-                            LanguageSyncMode::Bidirectional | LanguageSyncMode::ServerToClient
-                        )
-                    {
-                        if active_remote.is_some() && config.sync_server_when_on_client {
-                            if let Some(remote) = &active_remote {
-                                if let Some(c) = clients.get(&remote.client_id) {
-                                    c.send(&Message::ReleaseAllKeys);
+                    if config.detect_alt_shift_chord {
+                        if active_remote.is_some() {
+                            // While controlling a Client, only mirror the switch onto the Server
+                            // when mode is Bidirectional (in Server->Client Only, changing language
+                            // on the Client must NOT change the Server!).
+                            if config.language_sync_mode == LanguageSyncMode::Bidirectional
+                                && config.sync_server_when_on_client
+                            {
+                                if let Some(remote) = &active_remote {
+                                    if let Some(c) = clients.get(&remote.client_id) {
+                                        c.send(&Message::ReleaseAllKeys);
+                                    }
+                                }
+                                let installed = get_installed_languages();
+                                if let Some(next_lang) =
+                                    next_language_id(&installed, get_active_lang_id())
+                                {
+                                    let ok =
+                                        apply_language_id(next_lang, config.fallback_hotkey_pulse);
+                                    let actual_hkl = get_active_hkl();
+                                    let actual_lang = (actual_hkl & 0xFFFF) as u16;
+                                    let seq = lang_guard.next_local_seq_hkl(actual_hkl);
+                                    let msg = Message::LanguageSync {
+                                        lang_id: actual_lang,
+                                        hkl: actual_hkl,
+                                        seq,
+                                        source: config.screen_name.clone(),
+                                    };
+                                    broadcast_lang(
+                                        &clients,
+                                        &msg,
+                                        None,
+                                        &state,
+                                        actual_lang,
+                                        &config.screen_name,
+                                        ok,
+                                    );
+                                    sync_peers_snapshot(
+                                        &state,
+                                        &clients,
+                                        active_remote.as_ref().map(|r| r.client_id),
+                                    );
                                 }
                             }
-                            let installed = get_installed_languages();
-                            if let Some(next_lang) =
-                                next_language_id(&installed, get_active_lang_id())
-                            {
-                                let ok = apply_language_id(next_lang, config.fallback_hotkey_pulse);
-                                let actual_hkl = get_active_hkl();
-                                let actual_lang = (actual_hkl & 0xFFFF) as u16;
-                                let seq = lang_guard.next_local_seq_hkl(actual_hkl);
-                                let msg = Message::LanguageSync {
-                                    lang_id: actual_lang,
-                                    hkl: actual_hkl,
-                                    seq,
-                                    source: config.screen_name.clone(),
-                                };
-                                broadcast_lang(
-                                    &clients,
-                                    &msg,
-                                    None,
-                                    &state,
-                                    actual_lang,
-                                    &config.screen_name,
-                                    ok,
-                                );
-                                sync_peers_snapshot(
-                                    &state,
-                                    &clients,
-                                    active_remote.as_ref().map(|r| r.client_id),
-                                );
-                            }
-                        } else {
+                        } else if matches!(
+                            config.language_sync_mode,
+                            LanguageSyncMode::Bidirectional | LanguageSyncMode::ServerToClient
+                        ) {
                             pending_alt_shift_at = Some(Instant::now() + Duration::from_millis(65));
                         }
                     }
                 }
                 RawInputEvent::CtrlShiftTriggered => {
-                    if config.detect_alt_shift_chord
-                        && matches!(
-                            config.language_sync_mode,
-                            LanguageSyncMode::Bidirectional | LanguageSyncMode::ServerToClient
-                        )
-                    {
-                        if active_remote.is_some() && config.sync_server_when_on_client {
-                            // User pressed Ctrl+Shift while controlling a client:
-                            // switch layout VARIANT inside the SAME language (e.g. FA <-> FAS), NOT the language itself!
-                            if let Some(remote) = &active_remote {
-                                if let Some(c) = clients.get(&remote.client_id) {
-                                    c.send(&Message::ReleaseAllKeys);
+                    if config.detect_alt_shift_chord {
+                        if active_remote.is_some() {
+                            // While controlling a Client, only mirror Ctrl+Shift variant switches
+                            // onto the Server when mode is Bidirectional.
+                            if config.language_sync_mode == LanguageSyncMode::Bidirectional
+                                && config.sync_server_when_on_client
+                            {
+                                if let Some(remote) = &active_remote {
+                                    if let Some(c) = clients.get(&remote.client_id) {
+                                        c.send(&Message::ReleaseAllKeys);
+                                    }
+                                }
+                                let installed = get_installed_languages();
+                                let cur_hkl = get_active_hkl();
+                                if let Some(next_hkl) = next_variant_hkl(&installed, cur_hkl) {
+                                    let lang_id = (next_hkl & 0xFFFF) as u16;
+                                    let ok = apply_language_hkl(
+                                        lang_id,
+                                        next_hkl,
+                                        config.fallback_hotkey_pulse,
+                                    );
+                                    let actual_hkl = get_active_hkl();
+                                    let actual_lang = (actual_hkl & 0xFFFF) as u16;
+                                    let seq = lang_guard.next_local_seq_hkl(actual_hkl);
+                                    let msg = Message::LanguageSync {
+                                        lang_id: actual_lang,
+                                        hkl: actual_hkl,
+                                        seq,
+                                        source: config.screen_name.clone(),
+                                    };
+                                    broadcast_lang(
+                                        &clients,
+                                        &msg,
+                                        None,
+                                        &state,
+                                        actual_lang,
+                                        &config.screen_name,
+                                        ok,
+                                    );
+                                    sync_peers_snapshot(
+                                        &state,
+                                        &clients,
+                                        active_remote.as_ref().map(|r| r.client_id),
+                                    );
                                 }
                             }
-                            let installed = get_installed_languages();
-                            let cur_hkl = get_active_hkl();
-                            if let Some(next_hkl) = next_variant_hkl(&installed, cur_hkl) {
-                                let lang_id = (next_hkl & 0xFFFF) as u16;
-                                let ok = apply_language_hkl(
-                                    lang_id,
-                                    next_hkl,
-                                    config.fallback_hotkey_pulse,
-                                );
-                                let actual_hkl = get_active_hkl();
-                                let actual_lang = (actual_hkl & 0xFFFF) as u16;
-                                let seq = lang_guard.next_local_seq_hkl(actual_hkl);
-                                let msg = Message::LanguageSync {
-                                    lang_id: actual_lang,
-                                    hkl: actual_hkl,
-                                    seq,
-                                    source: config.screen_name.clone(),
-                                };
-                                broadcast_lang(
-                                    &clients,
-                                    &msg,
-                                    None,
-                                    &state,
-                                    actual_lang,
-                                    &config.screen_name,
-                                    ok,
-                                );
-                                sync_peers_snapshot(
-                                    &state,
-                                    &clients,
-                                    active_remote.as_ref().map(|r| r.client_id),
-                                );
-                            }
-                        } else {
+                        } else if matches!(
+                            config.language_sync_mode,
+                            LanguageSyncMode::Bidirectional | LanguageSyncMode::ServerToClient
+                        ) {
                             // Cursor is on server: let Windows switch FA <-> FAS, then read & broadcast the new HKL.
                             pending_alt_shift_at = Some(Instant::now() + Duration::from_millis(65));
                         }

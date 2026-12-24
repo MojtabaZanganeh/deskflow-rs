@@ -189,7 +189,7 @@ fn main() -> eframe::Result<()> {
     let init_size = if config.role == deskflow_rs_protocol::AppRole::Server {
         [476.0, 545.0]
     } else {
-        [476.0, 460.0]
+        [476.0, 480.0]
     };
 
     let native_options = eframe::NativeOptions {
