@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::config::LanguageSyncMode;
+
 /// 4-byte protocol magic identifier sent during handshake.
 pub const PROTOCOL_MAGIC: &[u8; 4] = b"DFRS";
 
@@ -130,6 +132,10 @@ pub enum Message {
 
     /// Plain-text UTF-8 clipboard update.
     ClipboardText { text: String, seq: u64 },
+
+    /// Synchronizes the active `LanguageSyncMode` from Server to connected Clients so
+    /// changing the direction mode on the Server immediately enforces it on both PCs.
+    SetLanguageSyncMode { mode: LanguageSyncMode },
 
     /// Fatal or informational protocol error sent before disconnecting.
     Error { message: String },

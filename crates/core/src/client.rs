@@ -306,15 +306,20 @@ fn run_client_session(
                 EngineCommand::SetLanguage(lang_id) => {
                     let ok = apply_language_id(lang_id, config.fallback_hotkey_pulse);
                     let hkl = get_active_hkl();
-                    let seq = lang_guard.next_local_seq(lang_id);
-                    send_msg(&Message::LanguageSync {
-                        lang_id,
-                        hkl,
-                        seq,
-                        source: config.screen_name.clone(),
-                    });
+                    let seq = lang_guard.next_local_seq_hkl(hkl);
+                    if matches!(
+                        config.language_sync_mode,
+                        LanguageSyncMode::Bidirectional | LanguageSyncMode::ClientToServer
+                    ) {
+                        send_msg(&Message::LanguageSync {
+                            lang_id,
+                            hkl,
+                            seq,
+                            source: config.screen_name.clone(),
+                        });
+                    }
                     if let Ok(mut s) = state.lock() {
-                        s.local_active_lang = get_active_lang_id();
+                        s.local_active_lang = (hkl & 0xFFFF) as u16;
                         s.record_language_event(config.screen_name.clone(), lang_id, ok);
                     }
                 }
@@ -590,6 +595,18 @@ fn run_client_session(
                                 s.local_active_lang = get_active_lang_id();
                                 s.record_language_event(source, next_lang, ok);
                             }
+                        }
+                    }
+                }
+                Message::SetLanguageSyncMode { mode } => {
+                    if config.language_sync_mode != mode {
+                        config.language_sync_mode = mode;
+                        pending_alt_shift_at = None;
+                        if let Ok(mut s) = state.lock() {
+                            s.push_log(
+                                LogLevel::Info,
+                                format!("Sync direction mode set by server -> {}", mode.label()),
+                            );
                         }
                     }
                 }

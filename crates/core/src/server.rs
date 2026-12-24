@@ -236,6 +236,12 @@ pub fn run_server(
                     config.sync_server_when_on_client = sync_server_when_on_client;
                     config.fallback_hotkey_pulse = fallback_hotkey_pulse;
                     pending_alt_shift_at = None;
+                    // Propagate direction mode to all connected Clients immediately so changing it
+                    // on the Server always enforces the exact same mode on both PCs!
+                    let mode_msg = Message::SetLanguageSyncMode { mode };
+                    for client in clients.values() {
+                        let _ = client.send(&mode_msg);
+                    }
                     log(
                         &state,
                         LogLevel::Info,
@@ -359,14 +365,20 @@ pub fn run_server(
                             layout_short_code(active_lang)
                         ),
                     );
-                    // Initial language alignment if Server->Client or Bidirectional
+                    // Always push the Server's active Sync Direction Mode so Client stays aligned
+                    if let Some(c) = clients.get(&id) {
+                        let _ = c.send(&Message::SetLanguageSyncMode {
+                            mode: config.language_sync_mode,
+                        });
+                    }
+                    // Initial language alignment ONLY if Server->Client or Bidirectional
                     if matches!(
                         config.language_sync_mode,
                         LanguageSyncMode::Bidirectional | LanguageSyncMode::ServerToClient
                     ) {
-                        let srv_lang = get_active_lang_id();
                         let srv_hkl = get_active_hkl();
-                        let seq = lang_guard.next_local_seq(srv_lang);
+                        let srv_lang = (srv_hkl & 0xFFFF) as u16;
+                        let seq = lang_guard.next_local_seq_hkl(srv_hkl);
                         if let Some(c) = clients.get(&id) {
                             let _ = c.send(&Message::LanguageSync {
                                 lang_id: srv_lang,
@@ -430,18 +442,23 @@ pub fn run_server(
                                         ),
                                     );
                                 }
-                                // Relay to any OTHER connected clients as well
-                                let relay = Message::LanguageSync {
-                                    lang_id,
-                                    hkl,
-                                    seq,
-                                    source,
-                                };
-                                for (&cid, client) in &clients {
-                                    if cid != id {
-                                        if client.send(&relay) {
-                                            if let Ok(mut s) = state.lock() {
-                                                s.packets_sent += 1;
+                                // Relay to any OTHER connected clients only when Server->Client pushing is allowed
+                                if matches!(
+                                    config.language_sync_mode,
+                                    LanguageSyncMode::Bidirectional | LanguageSyncMode::ServerToClient
+                                ) {
+                                    let relay = Message::LanguageSync {
+                                        lang_id,
+                                        hkl,
+                                        seq,
+                                        source,
+                                    };
+                                    for (&cid, client) in &clients {
+                                        if cid != id {
+                                            if client.send(&relay) {
+                                                if let Ok(mut s) = state.lock() {
+                                                    s.packets_sent += 1;
+                                                }
                                             }
                                         }
                                     }
@@ -679,12 +696,12 @@ pub fn run_server(
                                 next_language_id(&installed, get_active_lang_id())
                             {
                                 let ok = apply_language_id(next_lang, config.fallback_hotkey_pulse);
-                                let actual_lang = get_active_lang_id();
-                                let hkl = get_active_hkl();
-                                let seq = lang_guard.next_local_seq(actual_lang);
+                                let actual_hkl = get_active_hkl();
+                                let actual_lang = (actual_hkl & 0xFFFF) as u16;
+                                let seq = lang_guard.next_local_seq_hkl(actual_hkl);
                                 let msg = Message::LanguageSync {
-                                    lang_id: next_lang,
-                                    hkl,
+                                    lang_id: actual_lang,
+                                    hkl: actual_hkl,
                                     seq,
                                     source: config.screen_name.clone(),
                                 };
@@ -693,7 +710,7 @@ pub fn run_server(
                                     &msg,
                                     None,
                                     &state,
-                                    next_lang,
+                                    actual_lang,
                                     &config.screen_name,
                                     ok,
                                 );
@@ -806,7 +823,15 @@ pub fn run_server(
                                     sync_capture_flag(true);
                                     srv_injector.send(InjectAction::HideCursorCorner);
 
-                                    let srv_lang = get_active_lang_id();
+                                    let srv_lang = if matches!(
+                                        config.language_sync_mode,
+                                        LanguageSyncMode::Bidirectional
+                                            | LanguageSyncMode::ServerToClient
+                                    ) {
+                                        get_active_lang_id()
+                                    } else {
+                                        0
+                                    };
                                     let _ = client.send(&Message::ScreenEnter {
                                         norm_x: entry_x,
                                         norm_y: entry_y,

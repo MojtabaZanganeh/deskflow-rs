@@ -25,6 +25,7 @@ const TAG_FORCE_CYCLE_LANG: u8 = 14;
 const TAG_INSTALLED_LANGS: u8 = 15;
 const TAG_CLIPBOARD_TEXT: u8 = 16;
 const TAG_ERROR: u8 = 17;
+const TAG_SET_SYNC_MODE: u8 = 18;
 
 #[derive(Debug, Error)]
 pub enum CodecError {
@@ -145,6 +146,10 @@ pub fn write_message<W: Write>(writer: &mut W, msg: &Message) -> Result<(), Code
             buf.push(TAG_CLIPBOARD_TEXT);
             serde_json::to_writer(&mut buf, msg)?;
         }
+        Message::SetLanguageSyncMode { .. } => {
+            buf.push(TAG_SET_SYNC_MODE);
+            serde_json::to_writer(&mut buf, msg)?;
+        }
         Message::Error { .. } => {
             buf.push(TAG_ERROR);
             serde_json::to_writer(&mut buf, msg)?;
@@ -240,6 +245,7 @@ pub fn read_message<R: Read>(reader: &mut R) -> Result<Message, CodecError> {
         | TAG_FORCE_CYCLE_LANG
         | TAG_INSTALLED_LANGS
         | TAG_CLIPBOARD_TEXT
+        | TAG_SET_SYNC_MODE
         | TAG_ERROR => {
             let msg: Message = serde_json::from_slice(payload)?;
             Ok(msg)
