@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::io;
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
@@ -41,6 +41,12 @@ impl ConnectedClient {
             write_message(&mut *w, msg).is_ok()
         } else {
             false
+        }
+    }
+
+    fn shutdown(&self) {
+        if let Ok(w) = self.writer.lock() {
+            let _ = w.shutdown(Shutdown::Both);
         }
     }
 }
@@ -332,7 +338,9 @@ pub fn run_server(
                         .map(|(&cid, _)| cid)
                         .collect();
                     for old_id in stale_ids {
-                        clients.remove(&old_id);
+                        if let Some(old) = clients.remove(&old_id) {
+                            old.shutdown();
+                        }
                         if active_remote.as_ref().is_some_and(|r| r.client_id == old_id) {
                             active_remote = None;
                             capturing.store(false, Ordering::SeqCst);
@@ -1136,10 +1144,12 @@ pub fn run_server(
         }
     }
 
-    // Clean shutdown: release held keys on clients without hiding their cursors!
+    // Clean shutdown: release held keys and send immediate TCP FIN so clients reconnect right away!
     for client in clients.values() {
-        client.send(&Message::ReleaseAllKeys);
+        let _ = client.send(&Message::ReleaseAllKeys);
+        client.shutdown();
     }
+    clients.clear();
     if active_remote.is_some() {
         srv_injector.send(InjectAction::RestoreCursorCenter);
     }

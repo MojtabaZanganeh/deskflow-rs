@@ -1,5 +1,5 @@
 use std::io;
-use std::net::TcpStream;
+use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
@@ -50,7 +50,11 @@ pub fn run_client(
             s.push_log(LogLevel::Info, format!("Connecting to server {}...", target));
         }
 
-        let stream = match TcpStream::connect(&target) {
+        let connect_res = match target.to_socket_addrs().ok().and_then(|mut it| it.next()) {
+            Some(addr) => TcpStream::connect_timeout(&addr, Duration::from_secs(3)),
+            None => TcpStream::connect(&target),
+        };
+        let stream = match connect_res {
             Ok(st) => {
                 let _ = st.set_nodelay(true);
                 let _ = st.set_read_timeout(Some(Duration::from_secs(5)));
@@ -93,12 +97,21 @@ pub fn run_client(
         restore_cursor_to_center();
         if let Ok(mut s) = state.lock() {
             s.peers.clear();
+            if !stop_flag.load(Ordering::SeqCst) && config.auto_reconnect {
+                s.run_state = RunState::Reconnecting;
+                s.push_log(
+                    LogLevel::Warn,
+                    "Connection to server lost — reconnecting...",
+                );
+            }
         }
 
         if stop_flag.load(Ordering::SeqCst) || !config.auto_reconnect {
             break;
         }
-        sleep_interruptible(config.reconnect_interval_ms, &stop_flag);
+        attempt = 1;
+        // Fast first reconnect so Client pops right back online after a Server Restart
+        sleep_interruptible(config.reconnect_interval_ms.min(500), &stop_flag);
     }
 
     hooks.stop();
@@ -225,6 +238,8 @@ fn run_client_session(
         );
     }
 
+    // Keep a handle to force-shutdown the socket on keep-alive timeout so reader_handle exits immediately
+    let shutdown_sock = stream.try_clone().ok();
     // Separate reader thread so sending Alt+Shift from client is instant (sub-ms)
     let (net_tx, net_rx) = mpsc::channel::<Message>();
     let net_alive = Arc::new(AtomicBool::new(true));
@@ -233,7 +248,7 @@ fn run_client_session(
     let reader_handle = thread::Builder::new()
         .name("deskflow-rs-client-rx".to_string())
         .spawn(move || {
-            while !stop_c.load(Ordering::SeqCst) {
+            while !stop_c.load(Ordering::SeqCst) && net_alive_c.load(Ordering::SeqCst) {
                 match read_message(&mut stream) {
                     Ok(msg) => {
                         if net_tx.send(msg).is_err() {
@@ -295,6 +310,7 @@ fn run_client_session(
     let mut pending_recv_count: u64 = 0;
     let mut last_stats_flush = Instant::now();
     let mut first_net_msg: Option<Message> = None;
+    let mut last_server_msg = Instant::now();
 
     while !stop_flag.load(Ordering::SeqCst) && net_alive.load(Ordering::SeqCst) {
         // 1. Handle GUI commands
@@ -397,6 +413,7 @@ fn run_client_session(
         };
 
         while let Some(msg) = first_net_msg.take().or_else(|| net_rx.try_recv().ok()) {
+            last_server_msg = Instant::now();
             pending_recv_count += 1;
             match msg {
                 Message::KeepAlive { ts_ms } => {
@@ -783,12 +800,28 @@ fn run_client_session(
             }
         }
 
+        // 7. Keep-alive watchdog: Server pings every 2s, so 7s silence means Server restarted/died
+        if last_server_msg.elapsed() >= Duration::from_secs(7) {
+            if let Ok(mut s) = state.lock() {
+                s.push_log(
+                    LogLevel::Warn,
+                    "Server keep-alive timed out — closing stale socket...",
+                );
+            }
+            net_alive.store(false, Ordering::SeqCst);
+            break;
+        }
+
         // Event-driven wait: wakes in <0.1ms on any incoming server mouse/key frame (no 15.6ms sleep lag!)
         if let Ok(msg) = net_rx.recv_timeout(Duration::from_millis(4)) {
             first_net_msg = Some(msg);
         }
     }
 
+    net_alive.store(false, Ordering::SeqCst);
+    if let Some(s) = shutdown_sock {
+        let _ = s.shutdown(Shutdown::Both);
+    }
     if let Some(h) = reader_handle {
         let _ = h.join();
     }
