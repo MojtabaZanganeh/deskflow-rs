@@ -131,6 +131,7 @@ pub enum InjectAction {
     },
     HideCursorCorner,
     RestoreCursorCenter,
+    EnsureClientCursor,
     Stop,
 }
 
@@ -306,14 +307,14 @@ mod platform {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
         GetCursorPos, GetMessageW, GetSystemMetrics, PostThreadMessageW, RegisterClassW,
-        SetCursorPos, SetProcessDPIAware, SetWindowsHookExW, TranslateMessage,
-        UnhookWindowsHookEx, HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED,
-        LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
-        SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WH_KEYBOARD_LL, WH_MOUSE_LL,
-        WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-        WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN,
-        WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW,
-        XBUTTON1, XBUTTON2,
+        SetCursorPos, SetProcessDPIAware, SetWindowsHookExW, SystemParametersInfoW,
+        TranslateMessage, UnhookWindowsHookEx, HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT,
+        LLKHF_EXTENDED, LLKHF_INJECTED, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, SM_CXSCREEN,
+        SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+        WH_KEYBOARD_LL, WH_MOUSE_LL, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT,
+        WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
+        WNDCLASSW, XBUTTON1, XBUTTON2,
     };
 
     use super::{DesktopAttachResult, HookHandle, HookMode, InjectAction, RawInputEvent, ScreenBounds};
@@ -623,6 +624,10 @@ mod platform {
                 restore_cursor_to_center();
                 true
             }
+            InjectAction::EnsureClientCursor => {
+                ensure_client_cursor_visible();
+                true
+            }
             InjectAction::Stop => true,
         }
     }
@@ -644,6 +649,64 @@ mod platform {
         // off the bottom-right edge (LLMHF_INJECTED ensures mouse_proc ignores it cleanly).
         let _ = inject_mouse_abs_checked(1.0, 1.0);
         (hx, hy)
+    }
+
+    /// Ensures Windows renders the mouse cursor on a Client PC even when no physical mouse
+    /// is plugged in (`SM_MOUSEPRESENT == 0`) or freshly booted before local mouse input.
+    /// Matches official Deskflow's `MSWindowsComputer::setupMouseKeys()` fix verbatim!
+    pub fn ensure_client_cursor_visible() {
+        const SM_MOUSEPRESENT: i32 = 19;
+        const SPI_GETMOUSEKEYS: u32 = 0x0036;
+        const SPI_SETMOUSEKEYS: u32 = 0x0037;
+        const SPIF_SENDCHANGE: u32 = 0x0002;
+        const MKF_MOUSEKEYSON: u32 = 0x0000_0001;
+        const MKF_AVAILABLE: u32 = 0x0000_0002;
+        const MKF_REPLACENUMBERS: u32 = 0x0000_0080;
+
+        #[repr(C)]
+        struct MouseKeys {
+            cb_size: u32,
+            dw_flags: u32,
+            i_max_speed: u32,
+            i_time_to_max_speed: u32,
+            i_ctrl_speed: u32,
+            dw_reserved1: u32,
+            dw_reserved2: u32,
+        }
+
+        unsafe {
+            // Only needed when Windows reports no physical mouse present!
+            if GetSystemMetrics(SM_MOUSEPRESENT) != 0 {
+                return;
+            }
+            let mut mk = MouseKeys {
+                cb_size: std::mem::size_of::<MouseKeys>() as u32,
+                dw_flags: 0,
+                i_max_speed: 0,
+                i_time_to_max_speed: 0,
+                i_ctrl_speed: 0,
+                dw_reserved1: 0,
+                dw_reserved2: 0,
+            };
+            if SystemParametersInfoW(
+                SPI_GETMOUSEKEYS,
+                mk.cb_size,
+                &mut mk as *mut MouseKeys as *mut _,
+                0,
+            ) != 0
+            {
+                let desired = MKF_AVAILABLE | MKF_MOUSEKEYSON | MKF_REPLACENUMBERS;
+                if mk.dw_flags != desired {
+                    mk.dw_flags = desired;
+                    SystemParametersInfoW(
+                        SPI_SETMOUSEKEYS,
+                        mk.cb_size,
+                        &mut mk as *mut MouseKeys as *mut _,
+                        SPIF_SENDCHANGE,
+                    );
+                }
+            }
+        }
     }
 
     /// Moves the cursor back to the visible center of the virtual desktop AND emits a real
@@ -1291,6 +1354,7 @@ mod platform {
     pub fn hide_cursor_to_corner() -> (i32, i32) {
         (0, 0)
     }
+    pub fn ensure_client_cursor_visible() {}
     pub fn restore_cursor_to_center() {}
     pub fn start_hooks(
         _mode: HookMode,
@@ -1315,9 +1379,9 @@ mod platform {
 
 pub use platform::{
     attach_current_thread_keep_handle, attach_input_desktop, close_desktop_handle,
-    ensure_dpi_aware, get_cursor_pos, held_shift_keys, hide_cursor_to_corner, inject_key,
-    inject_mouse_abs, inject_mouse_button, inject_mouse_rel, inject_mouse_wheel,
-    input_desktop_name, primary_screen_bounds, release_all_keys, release_server_stuck_mods,
-    restore_cursor_to_center, set_cursor_pos, set_park_point, start_hooks, stop_hook_thread,
-    sync_capture_flag, virtual_screen_bounds,
+    ensure_client_cursor_visible, ensure_dpi_aware, get_cursor_pos, held_shift_keys,
+    hide_cursor_to_corner, inject_key, inject_mouse_abs, inject_mouse_button, inject_mouse_rel,
+    inject_mouse_wheel, input_desktop_name, primary_screen_bounds, release_all_keys,
+    release_server_stuck_mods, restore_cursor_to_center, set_cursor_pos, set_park_point,
+    start_hooks, stop_hook_thread, sync_capture_flag, virtual_screen_bounds,
 };

@@ -34,6 +34,8 @@ pub fn run_client(
     // so pressing Alt+Shift physically on the client updates the server too!
     let mut hooks = start_hooks(HookMode::ClientPassive, raw_tx.clone(), capturing);
     // Always ensure the client cursor starts visible after reboot or launch
+    // (including enabling MouseKeys when no physical mouse is attached, like official Deskflow)
+    crate::win_input::ensure_client_cursor_visible();
     restore_cursor_to_center();
 
     let mut attempt = 0u32;
@@ -287,6 +289,7 @@ fn run_client_session(
     let mut last_attach_warn_desk = String::new();
     if initial_attach.attached {
         // Ensure cursor is visible on the REAL active input desktop as soon as the session starts
+        injector.send(InjectAction::EnsureClientCursor);
         injector.send(InjectAction::RestoreCursorCenter);
     }
     if let Ok(mut s) = state.lock() {
@@ -426,6 +429,7 @@ fn run_client_session(
                 } => {
                     pending_abs = None;
                     is_entered = true;
+                    injector.send(InjectAction::EnsureClientCursor);
                     if let Some(res) = injector.send(InjectAction::MouseAbs { norm_x, norm_y }) {
                         if res.attached && !res.desktop_name.is_empty() {
                             current_desktop = res.desktop_name;
@@ -771,6 +775,7 @@ fn run_client_session(
                     *hooks = start_hooks(HookMode::ClientPassive, raw_tx.clone(), cap_dummy);
                     // Make the pointer immediately visible on boot attach, after login (Winlogon -> Default),
                     // or when UAC Secure Desktop appears while controlling the client.
+                    injector.send(InjectAction::EnsureClientCursor);
                     let became_visible_after_boot = prev_desk.is_empty();
                     let logged_in_to_default = prev_desk.eq_ignore_ascii_case("Winlogon")
                         && current_desktop.eq_ignore_ascii_case("Default");
