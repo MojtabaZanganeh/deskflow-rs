@@ -17,7 +17,7 @@ use crate::clipboard;
 use crate::events::{EngineCommand, EngineSnapshot, LogLevel, PeerInfo, RunState};
 use crate::language::{
     self, apply_language_hkl, apply_language_id, get_active_hkl, get_active_lang_id,
-    get_installed_languages, layout_short_code, next_language_id, LanguageGuard,
+    get_installed_languages, layout_short_code, next_language_id, next_variant_hkl, LanguageGuard,
 };
 use crate::win_input::{
     get_cursor_pos, held_shift_keys, input_desktop_name, set_park_point, start_hooks,
@@ -704,6 +704,60 @@ pub fn run_server(
                                 );
                             }
                         } else {
+                            pending_alt_shift_at = Some(Instant::now() + Duration::from_millis(65));
+                        }
+                    }
+                }
+                RawInputEvent::CtrlShiftTriggered => {
+                    if config.detect_alt_shift_chord
+                        && matches!(
+                            config.language_sync_mode,
+                            LanguageSyncMode::Bidirectional | LanguageSyncMode::ServerToClient
+                        )
+                    {
+                        if active_remote.is_some() && config.sync_server_when_on_client {
+                            // User pressed Ctrl+Shift while controlling a client:
+                            // switch layout VARIANT inside the SAME language (e.g. FA <-> FAS), NOT the language itself!
+                            if let Some(remote) = &active_remote {
+                                if let Some(c) = clients.get(&remote.client_id) {
+                                    c.send(&Message::ReleaseAllKeys);
+                                }
+                            }
+                            let installed = get_installed_languages();
+                            let cur_hkl = get_active_hkl();
+                            if let Some(next_hkl) = next_variant_hkl(&installed, cur_hkl) {
+                                let lang_id = (next_hkl & 0xFFFF) as u16;
+                                let ok = apply_language_hkl(
+                                    lang_id,
+                                    next_hkl,
+                                    config.fallback_hotkey_pulse,
+                                );
+                                let actual_hkl = get_active_hkl();
+                                let actual_lang = (actual_hkl & 0xFFFF) as u16;
+                                let seq = lang_guard.next_local_seq_hkl(actual_hkl);
+                                let msg = Message::LanguageSync {
+                                    lang_id: actual_lang,
+                                    hkl: actual_hkl,
+                                    seq,
+                                    source: config.screen_name.clone(),
+                                };
+                                broadcast_lang(
+                                    &clients,
+                                    &msg,
+                                    None,
+                                    &state,
+                                    actual_lang,
+                                    &config.screen_name,
+                                    ok,
+                                );
+                                sync_peers_snapshot(
+                                    &state,
+                                    &clients,
+                                    active_remote.as_ref().map(|r| r.client_id),
+                                );
+                            }
+                        } else {
+                            // Cursor is on server: let Windows switch FA <-> FAS, then read & broadcast the new HKL.
                             pending_alt_shift_at = Some(Instant::now() + Duration::from_millis(65));
                         }
                     }

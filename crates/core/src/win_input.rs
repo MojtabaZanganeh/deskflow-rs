@@ -58,8 +58,10 @@ pub enum RawInputEvent {
         extended: bool,
         pressed: bool,
     },
-    /// Fired whenever a clean `Alt + Shift` chord finishes releasing locally.
+    /// Fired whenever a clean `Alt + Shift` chord finishes releasing locally (language switch).
     AltShiftTriggered,
+    /// Fired whenever a clean `Ctrl + Shift` chord finishes releasing locally (variant switch e.g. FA <-> FAS).
+    CtrlShiftTriggered,
     /// Fired when `Ctrl + Alt + Esc` is pressed on the server (emergency return).
     EmergencyReturn,
     /// Fired when `Scroll Lock` is pressed on the server (pause/resume sharing).
@@ -889,11 +891,19 @@ mod platform {
                     }
                 }
 
-                // Track Alt + Shift chord on BOTH server and client!
-                if g.tracker.on_key(vk, pressed) {
-                    if let Some(tx) = &g.tx {
-                        let _ = tx.send(RawInputEvent::AltShiftTriggered);
+                // Track Alt + Shift (language) and Ctrl + Shift (variant e.g. FA <-> FAS) on BOTH PCs!
+                match g.tracker.on_key_chord(vk, pressed) {
+                    Some(crate::language::LayoutChord::AltShift) => {
+                        if let Some(tx) = &g.tx {
+                            let _ = tx.send(RawInputEvent::AltShiftTriggered);
+                        }
                     }
+                    Some(crate::language::LayoutChord::CtrlShift) => {
+                        if let Some(tx) = &g.tx {
+                            let _ = tx.send(RawInputEvent::CtrlShiftTriggered);
+                        }
+                    }
+                    None => {}
                 }
 
                 let is_mod_vk = matches!(

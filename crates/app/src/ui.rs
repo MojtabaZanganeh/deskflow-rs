@@ -325,8 +325,8 @@ impl DeskflowApp {
 
     fn compact_size_for_role(role: AppRole) -> Vec2 {
         match role {
-            AppRole::Server => Vec2::new(476.0, 575.0),
-            AppRole::Client => Vec2::new(476.0, 435.0),
+            AppRole::Server => Vec2::new(476.0, 545.0),
+            AppRole::Client => Vec2::new(476.0, 495.0),
         }
     }
 
@@ -736,48 +736,65 @@ impl DeskflowApp {
                                 });
                             });
 
-                            // Compact Server LAN IP strip
-                            if self.config.role == AppRole::Server {
-                                if let Some(primary_ip) = self.local_ips.first().cloned() {
-                                    ui.add_space(10.0);
-                                    Frame::new()
-                                        .fill(Palette::BG_INPUT)
-                                        .corner_radius(CornerRadius::same(8))
-                                        .stroke(Stroke::new(1.0, Palette::BORDER_SOFT))
-                                        .inner_margin(Margin::symmetric(10, 6))
-                                        .show(ui, |ui| {
-                                            ui.set_width(ui.available_width());
-                                            ui.horizontal(|ui| {
-                                                ui.label(
-                                                    RichText::new("LAN IP:")
-                                                        .size(11.5)
-                                                        .color(Palette::TEXT_MUTED),
-                                                );
-                                                ui.label(
-                                                    RichText::new(format!(
-                                                        "{}:{}",
-                                                        primary_ip, self.config.port
-                                                    ))
+                            // Compact endpoint strip (consistent style on BOTH Server and Client)
+                            let endpoint_row = if self.config.role == AppRole::Server {
+                                self.local_ips.first().cloned().map(|ip| {
+                                    (
+                                        "LAN IP:",
+                                        format!("{}:{}", ip, self.config.port),
+                                        ip,
+                                        Palette::CYAN,
+                                    )
+                                })
+                            } else {
+                                let target = self.config.server_addr.trim().to_string();
+                                if target.is_empty() {
+                                    None
+                                } else {
+                                    Some((
+                                        "Target:",
+                                        format!("{}:{}", target, self.config.port),
+                                        target,
+                                        Palette::VIOLET,
+                                    ))
+                                }
+                            };
+                            if let Some((label, endpoint, copy_val, accent)) = endpoint_row {
+                                ui.add_space(10.0);
+                                Frame::new()
+                                    .fill(Palette::BG_INPUT)
+                                    .corner_radius(CornerRadius::same(8))
+                                    .stroke(Stroke::new(1.0, Palette::BORDER_SOFT))
+                                    .inner_margin(Margin::symmetric(10, 6))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(label)
+                                                    .size(11.5)
+                                                    .color(Palette::TEXT_MUTED),
+                                            );
+                                            ui.label(
+                                                RichText::new(endpoint)
                                                     .size(11.5)
                                                     .strong()
                                                     .monospace()
-                                                    .color(Palette::CYAN),
-                                                );
-                                                ui.with_layout(
-                                                    egui::Layout::right_to_left(egui::Align::Center),
-                                                    |ui| {
-                                                        if ghost_button(ui, "Copy").clicked() {
-                                                            ui.ctx().copy_text(primary_ip.clone());
-                                                            self.save_toast = Some((
-                                                                format!("Copied {}", primary_ip),
-                                                                ui.ctx().input(|i| i.time) + 2.2,
-                                                            ));
-                                                        }
-                                                    },
-                                                );
-                                            });
+                                                    .color(accent),
+                                            );
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if ghost_button(ui, "Copy").clicked() {
+                                                        ui.ctx().copy_text(copy_val.clone());
+                                                        self.save_toast = Some((
+                                                            format!("Copied {}", copy_val),
+                                                            ui.ctx().input(|i| i.time) + 2.2,
+                                                        ));
+                                                    }
+                                                },
+                                            );
                                         });
-                                }
+                                    });
                             }
 
                             ui.add_space(10.0);

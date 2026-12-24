@@ -623,17 +623,18 @@ fn run_client_session(
             last_stats_flush = Instant::now();
         }
 
-        // 3. Detect local physical Alt+Shift presses on the CLIENT keyboard!
+        // 3. Detect local physical Alt+Shift (language) and Ctrl+Shift (variant e.g. FA <-> FAS) on CLIENT!
         while let Ok(ev) = raw_rx.try_recv() {
-            if let RawInputEvent::AltShiftTriggered = ev {
-                if config.detect_alt_shift_chord
-                    && matches!(
-                        config.language_sync_mode,
-                        LanguageSyncMode::Bidirectional | LanguageSyncMode::ClientToServer
-                    )
-                {
-                    pending_alt_shift_at = Some(Instant::now() + Duration::from_millis(65));
-                }
+            if matches!(
+                ev,
+                RawInputEvent::AltShiftTriggered | RawInputEvent::CtrlShiftTriggered
+            ) && config.detect_alt_shift_chord
+                && matches!(
+                    config.language_sync_mode,
+                    LanguageSyncMode::Bidirectional | LanguageSyncMode::ClientToServer
+                )
+            {
+                pending_alt_shift_at = Some(Instant::now() + Duration::from_millis(65));
             }
         }
 

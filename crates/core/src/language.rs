@@ -66,6 +66,15 @@ pub fn layout_display_name(lang_id: u16) -> &'static str {
     }
 }
 
+/// Kind of clean keyboard layout chord detected by `AltShiftTracker`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayoutChord {
+    /// `Alt + Shift`: switches between installed languages (e.g., EN <-> FA).
+    AltShift,
+    /// `Ctrl + Shift`: switches between layout variants inside the same language (e.g., FA <-> FAS).
+    CtrlShift,
+}
+
 /// Tracks `Alt + Shift` AND `Ctrl + Shift` chord presses in a low-level keyboard hook.
 ///
 /// Works reliably for:
@@ -78,7 +87,7 @@ pub struct AltShiftTracker {
     alt_down: bool,
     ctrl_down: bool,
     shift_down: bool,
-    chord_armed: bool,
+    armed_chord: Option<LayoutChord>,
     chord_polluted: bool,
 }
 
@@ -88,7 +97,7 @@ impl AltShiftTracker {
             alt_down: false,
             ctrl_down: false,
             shift_down: false,
-            chord_armed: false,
+            armed_chord: None,
             chord_polluted: false,
         }
     }
@@ -105,9 +114,9 @@ impl AltShiftTracker {
     pub const VK_LWIN: u16 = 0x5B;
     pub const VK_RWIN: u16 = 0x5C;
 
-    /// Feeds a raw virtual key event. Returns `true` exactly once when a clean
-    /// `Alt + Shift` or `Ctrl + Shift` chord finishes releasing.
-    pub fn on_key(&mut self, vk: u16, pressed: bool) -> bool {
+    /// Returns `Some(LayoutChord)` exactly once when a clean `Alt+Shift` or `Ctrl+Shift`
+    /// chord finishes releasing.
+    pub fn on_key_chord(&mut self, vk: u16, pressed: bool) -> Option<LayoutChord> {
         let is_alt = matches!(vk, Self::VK_MENU | Self::VK_LMENU | Self::VK_RMENU);
         let is_ctrl = matches!(vk, Self::VK_CONTROL | Self::VK_LCONTROL | Self::VK_RCONTROL);
         let is_shift = matches!(vk, Self::VK_SHIFT | Self::VK_LSHIFT | Self::VK_RSHIFT);
@@ -117,16 +126,15 @@ impl AltShiftTracker {
             self.alt_down = pressed;
             if pressed {
                 if self.ctrl_down {
-                    // Ctrl+Alt+... is not a layout switch chord
                     self.chord_polluted = true;
-                    self.chord_armed = false;
+                    self.armed_chord = None;
                 } else if self.shift_down && !self.chord_polluted {
-                    self.chord_armed = true;
+                    self.armed_chord = Some(LayoutChord::AltShift);
                 }
             } else {
                 return self.finish_if_ready();
             }
-            return false;
+            return None;
         }
 
         if is_ctrl {
@@ -134,56 +142,66 @@ impl AltShiftTracker {
             if pressed {
                 if self.alt_down {
                     self.chord_polluted = true;
-                    self.chord_armed = false;
+                    self.armed_chord = None;
                 } else if self.shift_down && !self.chord_polluted {
-                    self.chord_armed = true;
+                    self.armed_chord = Some(LayoutChord::CtrlShift);
                 }
             } else {
                 return self.finish_if_ready();
             }
-            return false;
+            return None;
         }
 
         if is_shift {
             self.shift_down = pressed;
             if pressed {
-                let single_primary = self.alt_down ^ self.ctrl_down;
-                if single_primary && !self.chord_polluted {
-                    self.chord_armed = true;
+                if self.alt_down && !self.ctrl_down && !self.chord_polluted {
+                    self.armed_chord = Some(LayoutChord::AltShift);
+                } else if self.ctrl_down && !self.alt_down && !self.chord_polluted {
+                    self.armed_chord = Some(LayoutChord::CtrlShift);
                 } else if self.alt_down && self.ctrl_down {
                     self.chord_polluted = true;
-                    self.chord_armed = false;
+                    self.armed_chord = None;
                 }
             } else {
                 return self.finish_if_ready();
             }
-            return false;
+            return None;
         }
 
         if pressed && (self.alt_down || self.ctrl_down || self.shift_down || is_win) {
             self.chord_polluted = true;
-            self.chord_armed = false;
+            self.armed_chord = None;
         }
 
         if !self.alt_down && !self.ctrl_down && !self.shift_down {
             self.chord_polluted = false;
         }
 
-        false
+        None
+    }
+
+    /// Convenience helper returning `true` for either `Alt+Shift` or `Ctrl+Shift`.
+    pub fn on_key(&mut self, vk: u16, pressed: bool) -> bool {
+        self.on_key_chord(vk, pressed).is_some()
     }
 
     pub fn reset(&mut self) {
         *self = Self::default();
     }
 
-    fn finish_if_ready(&mut self) -> bool {
-        let fire = self.chord_armed && !self.chord_polluted;
+    fn finish_if_ready(&mut self) -> Option<LayoutChord> {
+        let fire = if !self.chord_polluted {
+            self.armed_chord
+        } else {
+            None
+        };
         if !self.alt_down && !self.ctrl_down && !self.shift_down {
-            self.chord_armed = false;
+            self.armed_chord = None;
             self.chord_polluted = false;
-        } else if fire {
+        } else if fire.is_some() {
             // Fire on the first released key of the chord and disarm immediately
-            self.chord_armed = false;
+            self.armed_chord = None;
             self.chord_polluted = true;
         }
         fire
@@ -273,24 +291,53 @@ impl LanguageGuard {
     }
 }
 
-/// Computes the next language ID in the installed layout list after `current`.
+/// Computes the next primary language ID in the installed layout list after `current`.
+/// Skips duplicate variants of the SAME language (e.g. FA/FAS) so `Alt+Shift` switches languages cleanly.
 pub fn next_language_id(installed: &[LanguageInfo], current: u16) -> Option<u16> {
     if installed.is_empty() {
         return None;
     }
-    if installed.len() == 1 {
-        return Some(installed[0].lang_id);
+    let mut distinct: Vec<u16> = Vec::new();
+    for l in installed {
+        if !distinct
+            .iter()
+            .any(|&id| (id & 0x03FF) == (l.lang_id & 0x03FF))
+        {
+            distinct.push(l.lang_id);
+        }
     }
-    let idx = installed
+    if distinct.len() <= 1 {
+        return distinct.first().copied();
+    }
+    let idx = distinct
         .iter()
-        .position(|l| l.lang_id == current)
+        .position(|&id| id == current)
         .or_else(|| {
-            installed
+            distinct
                 .iter()
-                .position(|l| (l.lang_id & 0x03FF) == (current & 0x03FF))
+                .position(|&id| (id & 0x03FF) == (current & 0x03FF))
         })
         .unwrap_or(0);
-    Some(installed[(idx + 1) % installed.len()].lang_id)
+    Some(distinct[(idx + 1) % distinct.len()])
+}
+
+/// Computes the next keyboard layout variant (`HKL`) within the SAME primary language
+/// (e.g., `FA` <-> `FAS`) for `Ctrl + Shift` switching. Returns `None` if only 1 variant exists.
+pub fn next_variant_hkl(installed: &[LanguageInfo], current_hkl: u64) -> Option<u64> {
+    let cur_primary = (current_hkl & 0x03FF) as u16;
+    let variants: Vec<u64> = installed
+        .iter()
+        .filter(|l| (l.lang_id & 0x03FF) == cur_primary)
+        .map(|l| l.hkl)
+        .collect();
+    if variants.len() <= 1 {
+        return None;
+    }
+    let idx = variants
+        .iter()
+        .position(|&h| h == current_hkl)
+        .unwrap_or(0);
+    Some(variants[(idx + 1) % variants.len()])
 }
 
 #[cfg(windows)]
@@ -410,8 +457,13 @@ mod platform {
             let mut out = Vec::with_capacity(hkls.len());
             for hkl in hkls {
                 let raw = hkl as usize as u64;
-                let info = LanguageInfo::from_hkl(raw);
-                if !out.iter().any(|x: &LanguageInfo| x.lang_id == info.lang_id) {
+                let mut info = LanguageInfo::from_hkl(raw);
+                // Keep ALL distinct HKLs (e.g. FA AND FAS both share lang_id 0x0429!)
+                if !out.iter().any(|x: &LanguageInfo| x.hkl == info.hkl) {
+                    if info.lang_id == 0x0429 && ((raw >> 16) & 0xFFFF) != 0x0429 {
+                        info.short_code = "FAS".to_string();
+                        info.display_name = "Persian (Standard)".to_string();
+                    }
                     out.push(info);
                 }
             }
@@ -493,6 +545,17 @@ mod platform {
                         (l.hkl & 0xFFFF_0000) == (hkl_hint & 0xFFFF_0000)
                             && (l.lang_id & 0x03FF) == (lang_id & 0x03FF)
                     })
+                })
+                // If Windows assigned a different dynamic high-word HKL on the peer PC for the
+                // same primary language (e.g. FA -> FAS), switch to the other variant!
+                .or_else(|| {
+                    if same_primary {
+                        installed.iter().find(|l| {
+                            l.hkl != active_hkl_now && (l.lang_id & 0x03FF) == (lang_id & 0x03FF)
+                        })
+                    } else {
+                        None
+                    }
                 })
                 .or_else(|| installed.iter().find(|l| l.lang_id == lang_id))
                 .or_else(|| {
