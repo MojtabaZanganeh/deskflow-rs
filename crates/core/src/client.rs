@@ -600,26 +600,6 @@ fn run_client_session(
                         }
                     }
                 }
-                EngineCommand::UpdateLanguageConfig {
-                    mode,
-                    detect_alt_shift_chord,
-                    sync_os_layout_changes,
-                    sync_server_when_on_client,
-                    fallback_hotkey_pulse,
-                } => {
-                    config.language_sync_mode = mode;
-                    config.detect_alt_shift_chord = detect_alt_shift_chord;
-                    config.sync_os_layout_changes = sync_os_layout_changes;
-                    config.sync_server_when_on_client = sync_server_when_on_client;
-                    config.fallback_hotkey_pulse = fallback_hotkey_pulse;
-                    pending_alt_shift_at = None;
-                    if let Ok(mut s) = state.lock() {
-                        s.push_log(
-                            LogLevel::Info,
-                            format!("Language sync mode updated -> {}", mode.label()),
-                        );
-                    }
-                }
                 _ => {}
             }
         }
