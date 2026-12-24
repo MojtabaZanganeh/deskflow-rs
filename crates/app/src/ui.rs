@@ -18,6 +18,12 @@ use crate::topology_ui::draw_topology_canvas;
 use crate::tray::{TrayEvent, TrayHandle};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowMode {
+    Compact,
+    Full,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NavTab {
     Overview,
     Screens,
@@ -72,6 +78,7 @@ pub struct DeskflowApp {
     engine: EngineHandle,
     tray: TrayHandle,
     allow_quit: bool,
+    window_mode: WindowMode,
     tab: NavTab,
     port_text: String,
     log_filter: LogFilter,
@@ -115,6 +122,7 @@ impl DeskflowApp {
             engine,
             tray,
             allow_quit: false,
+            window_mode: WindowMode::Compact,
             tab: NavTab::Overview,
             port_text,
             log_filter: LogFilter::All,
@@ -315,6 +323,34 @@ impl DeskflowApp {
         self.engine.start(self.config.clone());
     }
 
+    fn set_window_mode(&mut self, ctx: &egui::Context, mode: WindowMode) {
+        self.window_mode = mode;
+        match mode {
+            WindowMode::Compact => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::new(440.0, 420.0)));
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(476.0, 475.0)));
+            }
+            WindowMode::Full => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::new(920.0, 620.0)));
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(1180.0, 760.0)));
+            }
+        }
+    }
+
+    fn apply_language_config(&mut self, ctx: &egui::Context, label: &str) {
+        let _ = self.config.save_to(&self.active_config_path());
+        if !self.service_running() {
+            self.engine.send_command(EngineCommand::UpdateLanguageConfig {
+                mode: self.config.language_sync_mode,
+                detect_alt_shift_chord: self.config.detect_alt_shift_chord,
+                sync_os_layout_changes: self.config.sync_os_layout_changes,
+                sync_server_when_on_client: self.config.sync_server_when_on_client,
+                fallback_hotkey_pulse: self.config.fallback_hotkey_pulse,
+            });
+        }
+        self.save_toast = Some((label.to_string(), ctx.input(|i| i.time) + 2.4));
+    }
+
     fn send_layout_update(&self) {
         let _ = self.config.save_to(&self.active_config_path());
         if !self.service_running() {
@@ -464,6 +500,11 @@ impl eframe::App for DeskflowApp {
             }
         }
 
+        if self.window_mode == WindowMode::Compact {
+            self.render_compact(ctx, &snap, pulse_phase);
+            return;
+        }
+
         // Sleek left sidebar
         egui::SidePanel::left("sidebar")
             .exact_width(228.0)
@@ -503,6 +544,349 @@ impl eframe::App for DeskflowApp {
 }
 
 impl DeskflowApp {
+    fn render_compact(&mut self, ctx: &egui::Context, snap: &EngineSnapshot, pulse_phase: f32) {
+        let running = self.is_active_running(snap);
+        let restarting = self.restarting_until.is_some();
+
+        let (state_label, state_color, is_pulsing) = if restarting {
+            ("Restarting", Palette::AMBER, true)
+        } else if snap.is_paused && snap.run_state.is_active() {
+            ("Paused", Palette::AMBER, false)
+        } else {
+            let color = match snap.run_state {
+                RunState::Connected | RunState::Listening => Palette::EMERALD,
+                RunState::Connecting | RunState::Reconnecting | RunState::Starting => Palette::AMBER,
+                RunState::Error => Palette::ROSE,
+                RunState::Stopped => Palette::TEXT_MUTED,
+            };
+            (snap.run_state.label(), color, snap.run_state.is_active())
+        };
+
+        egui::CentralPanel::default()
+            .frame(
+                Frame::new()
+                    .fill(Palette::BG_BASE)
+                    .inner_margin(Margin::symmetric(18, 16)),
+            )
+            .show(ctx, |ui| {
+                ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        // Top brand & live status header
+                        ui.horizontal(|ui| {
+                            draw_logo(ui, 30.0);
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new("Deskflow RS")
+                                        .size(16.0)
+                                        .strong()
+                                        .color(Palette::TEXT_PRIMARY),
+                                );
+                                ui.label(
+                                    RichText::new(concat!("v", env!("CARGO_PKG_VERSION")))
+                                        .size(10.5)
+                                        .color(Palette::TEXT_MUTED),
+                                );
+                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    status_pill(
+                                        ui,
+                                        state_label,
+                                        state_color,
+                                        if is_pulsing { pulse_phase } else { -1.0 },
+                                    );
+                                },
+                            );
+                        });
+
+                        ui.add_space(12.0);
+
+                        // Error banner (compact)
+                        if let Some(err) = &snap.error_message {
+                            card_accent(ui, Palette::ROSE, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(
+                                    RichText::new(err).size(11.5).strong().color(Palette::ROSE),
+                                );
+                            });
+                            ui.add_space(10.0);
+                        }
+
+                        // Compact connection card
+                        card(ui, |ui| {
+                            ui.set_width(ui.available_width());
+
+                            // Role switch row
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("MODE")
+                                        .size(10.5)
+                                        .strong()
+                                        .color(Palette::TEXT_MUTED),
+                                );
+                                ui.add_space(6.0);
+                                ui.add_enabled_ui(!running, |ui| {
+                                    for (role, label, accent) in [
+                                        (AppRole::Server, "Server", Palette::VIOLET),
+                                        (AppRole::Client, "Client", Palette::CYAN),
+                                    ] {
+                                        let active = self.config.role == role;
+                                        let resp = Frame::new()
+                                            .fill(if active {
+                                                egui::Color32::from_rgba_unmultiplied(
+                                                    accent.r(),
+                                                    accent.g(),
+                                                    accent.b(),
+                                                    44,
+                                                )
+                                            } else {
+                                                Palette::BG_CARD_ALT
+                                            })
+                                            .corner_radius(CornerRadius::same(8))
+                                            .stroke(Stroke::new(
+                                                if active { 1.3 } else { 1.0 },
+                                                if active { accent } else { Palette::BORDER },
+                                            ))
+                                            .inner_margin(Margin::symmetric(14, 6))
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    RichText::new(label)
+                                                        .size(12.0)
+                                                        .strong()
+                                                        .color(if active {
+                                                            Palette::TEXT_PRIMARY
+                                                        } else {
+                                                            Palette::TEXT_SECONDARY
+                                                        }),
+                                                );
+                                            })
+                                            .response
+                                            .interact(egui::Sense::click());
+                                        if resp.clicked() {
+                                            self.config.role = role;
+                                            let _ = self.config.save_to(&self.active_config_path());
+                                        }
+                                    }
+                                });
+                            });
+
+                            ui.add_space(12.0);
+
+                            // Screen Name
+                            let inner_w = ui.available_width();
+                            ui.label(
+                                RichText::new("Screen Name")
+                                    .size(11.5)
+                                    .strong()
+                                    .color(Palette::TEXT_SECONDARY),
+                            );
+                            ui.add_space(3.0);
+                            centered_input(ui, &mut self.config.screen_name, inner_w);
+
+                            ui.add_space(10.0);
+
+                            // IP / Hostname + Port row
+                            let port_w = 96.0;
+                            let ip_w = (inner_w - port_w - 10.0).max(120.0);
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    let ip_label = if self.config.role == AppRole::Server {
+                                        "Listen Address"
+                                    } else {
+                                        "Server IP / Hostname"
+                                    };
+                                    ui.label(
+                                        RichText::new(ip_label)
+                                            .size(11.5)
+                                            .strong()
+                                            .color(Palette::TEXT_SECONDARY),
+                                    );
+                                    ui.add_space(3.0);
+                                    if self.config.role == AppRole::Server {
+                                        centered_input(ui, &mut self.config.bind_addr, ip_w);
+                                    } else {
+                                        centered_input(ui, &mut self.config.server_addr, ip_w);
+                                    }
+                                });
+                                ui.add_space(10.0);
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        RichText::new("Port")
+                                            .size(11.5)
+                                            .strong()
+                                            .color(Palette::TEXT_SECONDARY),
+                                    );
+                                    ui.add_space(3.0);
+                                    centered_input(ui, &mut self.port_text, port_w);
+                                });
+                            });
+
+                            // Compact Server LAN IP strip
+                            if self.config.role == AppRole::Server {
+                                if let Some(primary_ip) = self.local_ips.first().cloned() {
+                                    ui.add_space(10.0);
+                                    Frame::new()
+                                        .fill(Palette::BG_INPUT)
+                                        .corner_radius(CornerRadius::same(8))
+                                        .stroke(Stroke::new(1.0, Palette::BORDER_SOFT))
+                                        .inner_margin(Margin::symmetric(10, 6))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new("LAN IP:")
+                                                        .size(11.5)
+                                                        .color(Palette::TEXT_MUTED),
+                                                );
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "{}:{}",
+                                                        primary_ip, self.config.port
+                                                    ))
+                                                    .size(11.5)
+                                                    .strong()
+                                                    .monospace()
+                                                    .color(Palette::CYAN),
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(egui::Align::Center),
+                                                    |ui| {
+                                                        if ghost_button(ui, "Copy").clicked() {
+                                                            ui.ctx().copy_text(primary_ip.clone());
+                                                            self.save_toast = Some((
+                                                                format!("Copied {}", primary_ip),
+                                                                ui.ctx().input(|i| i.time) + 2.2,
+                                                            ));
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                        });
+                                }
+                            }
+
+                            ui.add_space(10.0);
+
+                            // Live peers / RTT / active language summary strip
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!("{} peer(s)", snap.peers.len()))
+                                        .size(11.5)
+                                        .color(Palette::TEXT_SECONDARY),
+                                );
+                                if let Some(rtt) = snap.peers.iter().filter_map(|p| p.rtt_ms).next()
+                                {
+                                    ui.label(
+                                        RichText::new(format!("· {} ms", rtt))
+                                            .size(11.5)
+                                            .color(Palette::EMERALD),
+                                    );
+                                }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        compact_badge(
+                                            ui,
+                                            layout_short_code(snap.local_active_lang),
+                                            Palette::CYAN,
+                                        );
+                                        ui.label(
+                                            RichText::new("Lang:")
+                                                .size(11.0)
+                                                .color(Palette::TEXT_MUTED),
+                                        );
+                                    },
+                                );
+                            });
+                        });
+
+                        ui.add_space(12.0);
+
+                        // Primary action buttons
+                        ui.horizontal(|ui| {
+                            if restarting {
+                                status_pill(ui, "RESTARTING...", Palette::AMBER, pulse_phase);
+                            } else {
+                                let (btn_label, btn_color) = if running {
+                                    (
+                                        match self.config.role {
+                                            AppRole::Server => "Stop Server",
+                                            AppRole::Client => "Disconnect",
+                                        },
+                                        Palette::ROSE,
+                                    )
+                                } else {
+                                    (
+                                        match self.config.role {
+                                            AppRole::Server => "Start Server",
+                                            AppRole::Client => "Connect",
+                                        },
+                                        Palette::CYAN,
+                                    )
+                                };
+                                if primary_button(ui, btn_label, btn_color, Vec2::new(136.0, 38.0))
+                                    .clicked()
+                                {
+                                    self.toggle_engine(ctx, snap);
+                                }
+                                if secondary_button(ui, "Restart", Palette::CYAN, Vec2::new(92.0, 38.0))
+                                    .clicked()
+                                {
+                                    self.restart_engine(ctx);
+                                }
+                                if running && self.config.role == AppRole::Server {
+                                    let (pause_lbl, pause_accent) = if snap.is_paused {
+                                        ("Resume", Palette::EMERALD)
+                                    } else {
+                                        ("Pause", Palette::AMBER)
+                                    };
+                                    if secondary_button(
+                                        ui,
+                                        pause_lbl,
+                                        pause_accent,
+                                        Vec2::new(86.0, 38.0),
+                                    )
+                                    .clicked()
+                                    {
+                                        if self.service_running() {
+                                            self.send_service_cmd(&ServiceIpcCmd::TogglePause);
+                                        } else {
+                                            self.engine.send_command(EngineCommand::TogglePause);
+                                        }
+                                    }
+                                }
+                            }
+                        });
+
+                        ui.add_space(12.0);
+
+                        // Footer: toast + open full main window
+                        ui.horizontal(|ui| {
+                            if let Some((msg, _)) = &self.save_toast {
+                                status_pill(ui, msg, Palette::EMERALD, -1.0);
+                            }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if secondary_button(
+                                        ui,
+                                        "Open Main Window",
+                                        Palette::VIOLET,
+                                        Vec2::new(150.0, 32.0),
+                                    )
+                                    .clicked()
+                                    {
+                                        self.set_window_mode(ctx, WindowMode::Full);
+                                    }
+                                },
+                            );
+                        });
+                    });
+            });
+    }
+
     fn render_sidebar(&mut self, ui: &mut Ui, snap: &EngineSnapshot, pulse_phase: f32) {
         // Brand mark
         ui.horizontal(|ui| {
@@ -693,6 +1077,12 @@ impl DeskflowApp {
             if let Some((msg, _)) = &self.save_toast {
                 ui.add_space(6.0);
                 status_pill(ui, msg, Palette::EMERALD, -1.0);
+            }
+
+            ui.add_space(6.0);
+            if ghost_button(ui, "Compact View").clicked() {
+                let ctx = ui.ctx().clone();
+                self.set_window_mode(&ctx, WindowMode::Compact);
             }
         });
     }
@@ -1213,6 +1603,8 @@ impl DeskflowApp {
                     .interact(egui::Sense::click());
                 if resp.clicked() {
                     self.config.language_sync_mode = mode;
+                    let ctx = ui.ctx().clone();
+                    self.apply_language_config(&ctx, &format!("Language sync: {}", mode.label()));
                 }
                 ui.add_space(6.0);
             }
@@ -1231,30 +1623,42 @@ impl DeskflowApp {
             );
             ui.add_space(8.0);
 
-            setting_toggle_row(
+            if setting_toggle_row_changed(
                 ui,
                 "Instant Alt+Shift hook detection",
                 "Catch Alt+Shift chord releases immediately on both Server and Client keyboards.",
                 &mut self.config.detect_alt_shift_chord,
-            );
-            setting_toggle_row(
+            ) {
+                let ctx = ui.ctx().clone();
+                self.apply_language_config(&ctx, "Language options updated");
+            }
+            if setting_toggle_row_changed(
                 ui,
                 "Also sync taskbar / Win+Space switches",
                 "Poll the foreground window HKL every 120 ms with 400 ms echo suppression.",
                 &mut self.config.sync_os_layout_changes,
-            );
-            setting_toggle_row(
+            ) {
+                let ctx = ui.ctx().clone();
+                self.apply_language_config(&ctx, "Language options updated");
+            }
+            if setting_toggle_row_changed(
                 ui,
                 "Sync server layout when cursor is on client",
                 "Switch the server PC immediately when pressing Alt+Shift while controlling a client.",
                 &mut self.config.sync_server_when_on_client,
-            );
-            setting_toggle_row(
+            ) {
+                let ctx = ui.ctx().clone();
+                self.apply_language_config(&ctx, "Language options updated");
+            }
+            if setting_toggle_row_changed(
                 ui,
                 "Fallback synthetic Alt+Shift pulse",
                 "If an elevated or UWP app ignores WM_INPUTLANGCHANGEREQUEST, pulse Alt+Shift automatically.",
                 &mut self.config.fallback_hotkey_pulse,
-            );
+            ) {
+                let ctx = ui.ctx().clone();
+                self.apply_language_config(&ctx, "Language options updated");
+            }
         });
 
         ui.add_space(14.0);

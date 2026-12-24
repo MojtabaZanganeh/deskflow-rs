@@ -85,7 +85,7 @@ fn now_ms() -> u64 {
 }
 
 pub fn run_server(
-    config: AppConfig,
+    mut config: AppConfig,
     state: Arc<Mutex<EngineSnapshot>>,
     stop_flag: Arc<AtomicBool>,
     cmd_rx: Receiver<EngineCommand>,
@@ -220,6 +220,25 @@ pub fn run_server(
                 }
                 EngineCommand::SetMouseSpeed(speed) => {
                     mouse_speed = speed.clamp(0.25, 3.0);
+                }
+                EngineCommand::UpdateLanguageConfig {
+                    mode,
+                    detect_alt_shift_chord,
+                    sync_os_layout_changes,
+                    sync_server_when_on_client,
+                    fallback_hotkey_pulse,
+                } => {
+                    config.language_sync_mode = mode;
+                    config.detect_alt_shift_chord = detect_alt_shift_chord;
+                    config.sync_os_layout_changes = sync_os_layout_changes;
+                    config.sync_server_when_on_client = sync_server_when_on_client;
+                    config.fallback_hotkey_pulse = fallback_hotkey_pulse;
+                    pending_alt_shift_at = None;
+                    log(
+                        &state,
+                        LogLevel::Info,
+                        format!("Language sync mode updated -> {}", mode.label()),
+                    );
                 }
                 EngineCommand::TogglePause => {
                     paused = !paused;

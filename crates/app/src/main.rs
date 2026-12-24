@@ -98,21 +98,26 @@ fn run_service_agent() {
         if now_mtime != last_mtime {
             last_mtime = now_mtime;
             let new_cfg = AppConfig::load_from(&cfg_path);
-            let only_speed_changed = new_cfg.role == config.role
+            let core_same = new_cfg.role == config.role
                 && new_cfg.bind_addr == config.bind_addr
                 && new_cfg.server_addr == config.server_addr
                 && new_cfg.port == config.port
-                && new_cfg.screen_name == config.screen_name
+                && new_cfg.screen_name == config.screen_name;
+            let only_speed_changed = core_same
                 && new_cfg.language_sync_mode == config.language_sync_mode
                 && (new_cfg.client_mouse_speed - config.client_mouse_speed).abs() > 0.001;
-            let only_layout_changed = new_cfg.role == config.role
-                && new_cfg.bind_addr == config.bind_addr
-                && new_cfg.server_addr == config.server_addr
-                && new_cfg.port == config.port
-                && new_cfg.screen_name == config.screen_name
+            let only_layout_changed = core_same
                 && new_cfg.language_sync_mode == config.language_sync_mode
                 && (new_cfg.client_mouse_speed - config.client_mouse_speed).abs() <= 0.001
                 && new_cfg.layout.nodes != config.layout.nodes;
+            let only_lang_changed = core_same
+                && (new_cfg.client_mouse_speed - config.client_mouse_speed).abs() <= 0.001
+                && new_cfg.layout.nodes == config.layout.nodes
+                && (new_cfg.language_sync_mode != config.language_sync_mode
+                    || new_cfg.detect_alt_shift_chord != config.detect_alt_shift_chord
+                    || new_cfg.sync_os_layout_changes != config.sync_os_layout_changes
+                    || new_cfg.sync_server_when_on_client != config.sync_server_when_on_client
+                    || new_cfg.fallback_hotkey_pulse != config.fallback_hotkey_pulse);
 
             config = new_cfg;
             if desired_running {
@@ -120,6 +125,14 @@ fn run_service_agent() {
                     engine.send_command(EngineCommand::SetMouseSpeed(config.client_mouse_speed));
                 } else if only_layout_changed {
                     engine.send_command(EngineCommand::UpdateLayout(config.layout.clone()));
+                } else if only_lang_changed {
+                    engine.send_command(EngineCommand::UpdateLanguageConfig {
+                        mode: config.language_sync_mode,
+                        detect_alt_shift_chord: config.detect_alt_shift_chord,
+                        sync_os_layout_changes: config.sync_os_layout_changes,
+                        sync_server_when_on_client: config.sync_server_when_on_client,
+                        fallback_hotkey_pulse: config.fallback_hotkey_pulse,
+                    });
                 } else {
                     engine.stop();
                     engine.start(config.clone());
@@ -177,8 +190,8 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_title(WINDOW_TITLE)
             .with_icon(std::sync::Arc::new(icon))
-            .with_inner_size([1180.0, 760.0])
-            .with_min_inner_size([920.0, 620.0])
+            .with_inner_size([476.0, 475.0])
+            .with_min_inner_size([440.0, 420.0])
             .with_visible(!start_hidden),
         ..Default::default()
     };

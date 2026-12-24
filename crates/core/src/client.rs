@@ -23,7 +23,7 @@ use crate::win_input::{
 };
 
 pub fn run_client(
-    config: AppConfig,
+    mut config: AppConfig,
     state: Arc<Mutex<EngineSnapshot>>,
     stop_flag: Arc<AtomicBool>,
     cmd_rx: Receiver<EngineCommand>,
@@ -80,7 +80,7 @@ pub fn run_client(
         let _ = run_client_session(
             stream,
             &target,
-            &config,
+            &mut config,
             &state,
             &stop_flag,
             &cmd_rx,
@@ -111,7 +111,7 @@ pub fn run_client(
 fn run_client_session(
     mut stream: TcpStream,
     addr: &str,
-    config: &AppConfig,
+    config: &mut AppConfig,
     state: &Arc<Mutex<EngineSnapshot>>,
     stop_flag: &Arc<AtomicBool>,
     cmd_rx: &Receiver<EngineCommand>,
@@ -334,6 +334,26 @@ fn run_client_session(
                             s.local_active_lang = get_active_lang_id();
                             s.record_language_event(config.screen_name.clone(), next_lang, ok);
                         }
+                    }
+                }
+                EngineCommand::UpdateLanguageConfig {
+                    mode,
+                    detect_alt_shift_chord,
+                    sync_os_layout_changes,
+                    sync_server_when_on_client,
+                    fallback_hotkey_pulse,
+                } => {
+                    config.language_sync_mode = mode;
+                    config.detect_alt_shift_chord = detect_alt_shift_chord;
+                    config.sync_os_layout_changes = sync_os_layout_changes;
+                    config.sync_server_when_on_client = sync_server_when_on_client;
+                    config.fallback_hotkey_pulse = fallback_hotkey_pulse;
+                    pending_alt_shift_at = None;
+                    if let Ok(mut s) = state.lock() {
+                        s.push_log(
+                            LogLevel::Info,
+                            format!("Language sync mode updated -> {}", mode.label()),
+                        );
                     }
                 }
                 _ => {}
@@ -578,6 +598,26 @@ fn run_client_session(
                         if let Ok(mut s) = state.lock() {
                             s.clipboard_syncs += 1;
                         }
+                    }
+                }
+                EngineCommand::UpdateLanguageConfig {
+                    mode,
+                    detect_alt_shift_chord,
+                    sync_os_layout_changes,
+                    sync_server_when_on_client,
+                    fallback_hotkey_pulse,
+                } => {
+                    config.language_sync_mode = mode;
+                    config.detect_alt_shift_chord = detect_alt_shift_chord;
+                    config.sync_os_layout_changes = sync_os_layout_changes;
+                    config.sync_server_when_on_client = sync_server_when_on_client;
+                    config.fallback_hotkey_pulse = fallback_hotkey_pulse;
+                    pending_alt_shift_at = None;
+                    if let Ok(mut s) = state.lock() {
+                        s.push_log(
+                            LogLevel::Info,
+                            format!("Language sync mode updated -> {}", mode.label()),
+                        );
                     }
                 }
                 _ => {}

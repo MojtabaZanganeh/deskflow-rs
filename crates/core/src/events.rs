@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 
 use chrono::Local;
-use deskflow_rs_protocol::{AppRole, ScreenLayout};
+use deskflow_rs_protocol::{AppRole, LanguageSyncMode, ScreenLayout};
 use serde::{Deserialize, Serialize};
 
 use crate::language::{layout_display_name, layout_short_code};
@@ -184,6 +184,13 @@ pub enum EngineCommand {
     ReturnToServer,
     TogglePause,
     SetMouseSpeed(f32),
+    UpdateLanguageConfig {
+        mode: LanguageSyncMode,
+        detect_alt_shift_chord: bool,
+        sync_os_layout_changes: bool,
+        sync_server_when_on_client: bool,
+        fallback_hotkey_pulse: bool,
+    },
 }
 
 /// Serializable command envelope passed from the GUI to the always-on background service agent
