@@ -4,8 +4,8 @@ use thiserror::Error;
 
 use crate::messages::{Message, MouseBtn, PROTOCOL_MAGIC};
 
-/// Maximum permitted frame payload length (4 MiB) to guard against malformed inputs.
-pub const MAX_FRAME_LEN: usize = 4 * 1024 * 1024;
+/// Maximum permitted frame payload length (32 MiB) for LAN clipboard images and media chunks.
+pub const MAX_FRAME_LEN: usize = 32 * 1024 * 1024;
 
 // Message type tags for length-prefixed framing: [u32 BE len][u8 tag][payload...]
 const TAG_HELLO: u8 = 1;
@@ -26,6 +26,10 @@ const TAG_INSTALLED_LANGS: u8 = 15;
 const TAG_CLIPBOARD_TEXT: u8 = 16;
 const TAG_ERROR: u8 = 17;
 const TAG_SET_SYNC_MODE: u8 = 18;
+const TAG_CLIPBOARD_IMAGE: u8 = 19;
+const TAG_CLIPBOARD_FILE_BEGIN: u8 = 20;
+const TAG_CLIPBOARD_FILE_CHUNK: u8 = 21;
+const TAG_CLIPBOARD_FILE_END: u8 = 22;
 
 #[derive(Debug, Error)]
 pub enum CodecError {
@@ -146,6 +150,35 @@ pub fn write_message<W: Write>(writer: &mut W, msg: &Message) -> Result<(), Code
             buf.push(TAG_CLIPBOARD_TEXT);
             serde_json::to_writer(&mut buf, msg)?;
         }
+        Message::ClipboardImage { dib, seq } => {
+            buf.reserve(9 + dib.len());
+            buf.push(TAG_CLIPBOARD_IMAGE);
+            buf.extend_from_slice(&seq.to_be_bytes());
+            buf.extend_from_slice(dib);
+        }
+        Message::ClipboardFileBegin { .. } => {
+            buf.push(TAG_CLIPBOARD_FILE_BEGIN);
+            serde_json::to_writer(&mut buf, msg)?;
+        }
+        Message::ClipboardFileChunk {
+            transfer_id,
+            file_index,
+            data,
+        } => {
+            buf.reserve(13 + data.len());
+            buf.push(TAG_CLIPBOARD_FILE_CHUNK);
+            buf.extend_from_slice(&transfer_id.to_be_bytes());
+            buf.extend_from_slice(&file_index.to_be_bytes());
+            buf.extend_from_slice(data);
+        }
+        Message::ClipboardFileEnd {
+            transfer_id,
+            file_count,
+        } => {
+            buf.push(TAG_CLIPBOARD_FILE_END);
+            buf.extend_from_slice(&transfer_id.to_be_bytes());
+            buf.extend_from_slice(&file_count.to_be_bytes());
+        }
         Message::SetLanguageSyncMode { .. } => {
             buf.push(TAG_SET_SYNC_MODE);
             serde_json::to_writer(&mut buf, msg)?;
@@ -239,12 +272,42 @@ pub fn read_message<R: Read>(reader: &mut R) -> Result<Message, CodecError> {
             })
         }
         TAG_RELEASE_ALL_KEYS => Ok(Message::ReleaseAllKeys),
+        TAG_CLIPBOARD_IMAGE => {
+            let seq = read_u64(payload, 0, tag)?;
+            let dib = payload
+                .get(8..)
+                .ok_or(CodecError::MalformedPayload(tag))?
+                .to_vec();
+            Ok(Message::ClipboardImage { dib, seq })
+        }
+        TAG_CLIPBOARD_FILE_CHUNK => {
+            let transfer_id = read_u64(payload, 0, tag)?;
+            let file_index = read_u32(payload, 8, tag)?;
+            let data = payload
+                .get(12..)
+                .ok_or(CodecError::MalformedPayload(tag))?
+                .to_vec();
+            Ok(Message::ClipboardFileChunk {
+                transfer_id,
+                file_index,
+                data,
+            })
+        }
+        TAG_CLIPBOARD_FILE_END => {
+            let transfer_id = read_u64(payload, 0, tag)?;
+            let file_count = read_u32(payload, 8, tag)?;
+            Ok(Message::ClipboardFileEnd {
+                transfer_id,
+                file_count,
+            })
+        }
         TAG_HELLO
         | TAG_HELLO_ACK
         | TAG_LANGUAGE_SYNC
         | TAG_FORCE_CYCLE_LANG
         | TAG_INSTALLED_LANGS
         | TAG_CLIPBOARD_TEXT
+        | TAG_CLIPBOARD_FILE_BEGIN
         | TAG_SET_SYNC_MODE
         | TAG_ERROR => {
             let msg: Message = serde_json::from_slice(payload)?;
@@ -259,6 +322,13 @@ fn read_u16(buf: &[u8], offset: usize, tag: u8) -> Result<u16, CodecError> {
         .get(offset..offset + 2)
         .ok_or(CodecError::MalformedPayload(tag))?;
     Ok(u16::from_be_bytes([slice[0], slice[1]]))
+}
+
+fn read_u32(buf: &[u8], offset: usize, tag: u8) -> Result<u32, CodecError> {
+    let slice = buf
+        .get(offset..offset + 4)
+        .ok_or(CodecError::MalformedPayload(tag))?;
+    Ok(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
 fn read_i32(buf: &[u8], offset: usize, tag: u8) -> Result<i32, CodecError> {

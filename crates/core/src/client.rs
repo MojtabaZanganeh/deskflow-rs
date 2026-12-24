@@ -277,8 +277,9 @@ fn run_client_session(
     let mut last_lang_poll = Instant::now();
     let mut last_clip_poll = Instant::now();
     let mut last_clip_seq = clipboard::sequence_number();
-    let mut last_clip_text = String::new();
+    let mut last_clip_hash: u64 = 0;
     let mut clip_msg_seq: u64 = 1;
+    let mut clip_file_rx = clipboard::FileReceiver::new();
     let (mut injector, initial_attach) = InputInjector::new();
     // Only record current_desktop if attach truly succeeded; otherwise keep empty so we retry at boot!
     let mut current_desktop = if initial_attach.attached {
@@ -632,11 +633,58 @@ fn run_client_session(
                     }
                 }
                 Message::ClipboardText { text, .. } if config.clipboard_sync => {
-                    if text != last_clip_text && clipboard::write_text(&text) {
-                        last_clip_text = text;
+                    let h = clipboard::content_hash(text.as_bytes());
+                    if h != last_clip_hash && clipboard::write_text(&text) {
+                        last_clip_hash = h;
                         last_clip_seq = clipboard::sequence_number();
                         if let Ok(mut s) = state.lock() {
                             s.clipboard_syncs += 1;
+                        }
+                    }
+                }
+                Message::ClipboardImage { dib, .. } if config.clipboard_sync => {
+                    let h = clipboard::content_hash(&dib);
+                    if h != last_clip_hash && clipboard::write_image_dib(&dib) {
+                        last_clip_hash = h;
+                        last_clip_seq = clipboard::sequence_number();
+                        let kb = dib.len() / 1024;
+                        if let Ok(mut s) = state.lock() {
+                            s.clipboard_syncs += 1;
+                            s.push_log(
+                                LogLevel::Info,
+                                format!("Clipboard image synced from server ({} KB)", kb),
+                            );
+                        }
+                    }
+                }
+                Message::ClipboardFileBegin {
+                    transfer_id,
+                    file_index,
+                    name,
+                    ..
+                } if config.clipboard_sync => {
+                    clip_file_rx.on_begin(transfer_id, file_index, &name);
+                }
+                Message::ClipboardFileChunk {
+                    transfer_id,
+                    file_index,
+                    data,
+                } if config.clipboard_sync => {
+                    clip_file_rx.on_chunk(transfer_id, file_index, &data);
+                }
+                Message::ClipboardFileEnd { transfer_id, .. } if config.clipboard_sync => {
+                    if let Some(paths) = clip_file_rx.on_end(transfer_id) {
+                        last_clip_hash = clipboard::files_hash(&paths);
+                        last_clip_seq = clipboard::sequence_number();
+                        if let Ok(mut s) = state.lock() {
+                            s.clipboard_syncs += 1;
+                            s.push_log(
+                                LogLevel::Info,
+                                format!(
+                                    "Clipboard files synced from server ({} file(s))",
+                                    paths.len()
+                                ),
+                            );
                         }
                     }
                 }
@@ -731,22 +779,83 @@ fn run_client_session(
             }
         }
 
-        // 5. Poll client clipboard changes (works on active Default desktop even in Service Mode)
+        // 5. Poll client clipboard changes (text, screenshots/images CF_DIB, and video/files CF_HDROP)
         if config.clipboard_sync && last_clip_poll.elapsed() >= Duration::from_millis(300) {
             last_clip_poll = Instant::now();
             let seq = clipboard::sequence_number();
             if seq != last_clip_seq {
-                if let Some(text) = clipboard::read_text() {
-                    last_clip_seq = seq;
-                    if !text.is_empty() && text != last_clip_text {
-                        last_clip_text = text.clone();
-                        send_msg(&Message::ClipboardText {
-                            text,
-                            seq: clip_msg_seq,
-                        });
-                        clip_msg_seq += 1;
-                        if let Ok(mut s) = state.lock() {
-                            s.clipboard_syncs += 1;
+                last_clip_seq = seq;
+                if let Some(content) = clipboard::read_content() {
+                    match content {
+                        clipboard::ClipboardContent::Text(text) => {
+                            let h = clipboard::content_hash(text.as_bytes());
+                            if !text.is_empty() && h != last_clip_hash {
+                                last_clip_hash = h;
+                                send_msg(&Message::ClipboardText {
+                                    text,
+                                    seq: clip_msg_seq,
+                                });
+                                clip_msg_seq += 1;
+                                if let Ok(mut s) = state.lock() {
+                                    s.clipboard_syncs += 1;
+                                }
+                            }
+                        }
+                        clipboard::ClipboardContent::ImageDib(dib) => {
+                            let h = clipboard::content_hash(&dib);
+                            if h != last_clip_hash {
+                                last_clip_hash = h;
+                                let kb = dib.len() / 1024;
+                                let msg = Message::ClipboardImage {
+                                    dib,
+                                    seq: clip_msg_seq,
+                                };
+                                clip_msg_seq += 1;
+                                let w = Arc::clone(&writer);
+                                thread::spawn(move || {
+                                    if let Ok(mut guard) = w.lock() {
+                                        let _ = write_message(&mut *guard, &msg);
+                                    }
+                                });
+                                if let Ok(mut s) = state.lock() {
+                                    s.clipboard_syncs += 1;
+                                    s.push_log(
+                                        LogLevel::Info,
+                                        format!("Sent clipboard image ({} KB) to server", kb),
+                                    );
+                                }
+                            }
+                        }
+                        clipboard::ClipboardContent::Files(paths) => {
+                            let h = clipboard::files_hash(&paths);
+                            if h != last_clip_hash {
+                                last_clip_hash = h;
+                                let count = paths.len();
+                                let now_ms = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_millis() as u64)
+                                    .unwrap_or(0);
+                                let transfer_id = now_ms.wrapping_shl(16) ^ clip_msg_seq;
+                                clip_msg_seq += 1;
+                                let w = Arc::clone(&writer);
+                                clipboard::stream_files_async(paths, transfer_id, move |msg| {
+                                    if let Ok(mut guard) = w.lock() {
+                                        write_message(&mut *guard, msg).is_ok()
+                                    } else {
+                                        false
+                                    }
+                                });
+                                if let Ok(mut s) = state.lock() {
+                                    s.clipboard_syncs += 1;
+                                    s.push_log(
+                                        LogLevel::Info,
+                                        format!(
+                                            "Streaming {} clipboard file(s) to server...",
+                                            count
+                                        ),
+                                    );
+                                }
+                            }
                         }
                     }
                 }

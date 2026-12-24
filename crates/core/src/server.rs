@@ -155,8 +155,9 @@ pub fn run_server(
     let mut last_keepalive = Instant::now();
     let mut last_clip_poll = Instant::now();
     let mut last_clip_seq = clipboard::sequence_number();
-    let mut last_clip_text = String::new();
+    let mut last_clip_hash: u64 = 0;
     let mut clip_msg_seq: u64 = 1;
+    let mut clip_file_rx = clipboard::FileReceiver::new();
     let mut edge_cooldown_until = Instant::now();
     let mut current_desktop = input_desktop_name();
     let mut last_desktop_poll = Instant::now();
@@ -510,14 +511,15 @@ pub fn run_server(
                             );
                         }
                         Message::ClipboardText { text, .. } if config.clipboard_sync => {
-                            if text != last_clip_text && clipboard::write_text(&text) {
-                                last_clip_text = text.clone();
+                            let h = clipboard::content_hash(text.as_bytes());
+                            if h != last_clip_hash && clipboard::write_text(&text) {
+                                last_clip_hash = h;
                                 last_clip_seq = clipboard::sequence_number();
                                 if let Ok(mut s) = state.lock() {
                                     s.clipboard_syncs += 1;
                                     s.push_log(
                                         LogLevel::Info,
-                                        format!("Clipboard synced from client ({} chars)", text.chars().count()),
+                                        format!("Clipboard text synced from client ({} chars)", text.chars().count()),
                                     );
                                 }
                                 let relay = Message::ClipboardText {
@@ -529,6 +531,104 @@ pub fn run_server(
                                     if cid != id {
                                         client.send(&relay);
                                     }
+                                }
+                            }
+                        }
+                        Message::ClipboardImage { dib, .. } if config.clipboard_sync => {
+                            let h = clipboard::content_hash(&dib);
+                            if h != last_clip_hash && clipboard::write_image_dib(&dib) {
+                                last_clip_hash = h;
+                                last_clip_seq = clipboard::sequence_number();
+                                let kb = dib.len() / 1024;
+                                if let Ok(mut s) = state.lock() {
+                                    s.clipboard_syncs += 1;
+                                    s.push_log(
+                                        LogLevel::Info,
+                                        format!("Clipboard image synced from client ({} KB)", kb),
+                                    );
+                                }
+                                let writers: Vec<Arc<Mutex<TcpStream>>> = clients
+                                    .iter()
+                                    .filter(|(&cid, _)| cid != id)
+                                    .map(|(_, c)| Arc::clone(&c.writer))
+                                    .collect();
+                                if !writers.is_empty() {
+                                    let seq_id = clip_msg_seq;
+                                    clip_msg_seq += 1;
+                                    let relay = Message::ClipboardImage { dib, seq: seq_id };
+                                    thread::spawn(move || {
+                                        for w in writers {
+                                            if let Ok(mut guard) = w.lock() {
+                                                let _ = write_message(&mut *guard, &relay);
+                                            }
+                                        }
+                                    });
+                                }
+                            }
+                        }
+                        Message::ClipboardFileBegin {
+                            transfer_id,
+                            file_index,
+                            file_count,
+                            name,
+                            total_size,
+                        } if config.clipboard_sync => {
+                            clip_file_rx.on_begin(transfer_id, file_index, &name);
+                            let relay = Message::ClipboardFileBegin {
+                                transfer_id,
+                                file_index,
+                                file_count,
+                                name,
+                                total_size,
+                            };
+                            for (&cid, client) in &clients {
+                                if cid != id {
+                                    let _ = client.send(&relay);
+                                }
+                            }
+                        }
+                        Message::ClipboardFileChunk {
+                            transfer_id,
+                            file_index,
+                            data,
+                        } if config.clipboard_sync => {
+                            clip_file_rx.on_chunk(transfer_id, file_index, &data);
+                            let relay = Message::ClipboardFileChunk {
+                                transfer_id,
+                                file_index,
+                                data,
+                            };
+                            for (&cid, client) in &clients {
+                                if cid != id {
+                                    let _ = client.send(&relay);
+                                }
+                            }
+                        }
+                        Message::ClipboardFileEnd {
+                            transfer_id,
+                            file_count,
+                        } if config.clipboard_sync => {
+                            if let Some(paths) = clip_file_rx.on_end(transfer_id) {
+                                last_clip_hash = clipboard::files_hash(&paths);
+                                last_clip_seq = clipboard::sequence_number();
+                                if let Ok(mut s) = state.lock() {
+                                    s.clipboard_syncs += 1;
+                                    s.push_log(
+                                        LogLevel::Info,
+                                        format!(
+                                            "Clipboard files synced from client ({} file(s))",
+                                            paths.len()
+                                        ),
+                                    );
+                                }
+                            }
+                            let relay = Message::ClipboardFileEnd {
+                                transfer_id,
+                                file_count,
+                            };
+                            for (&cid, client) in &clients {
+                                if cid != id {
+                                    let _ = client.send(&relay);
                                 }
                             }
                         }
@@ -1116,25 +1216,93 @@ pub fn run_server(
             }
         }
 
-        // 7. Poll server clipboard changes (works on active Default desktop even in Service Mode)
+        // 7. Poll server clipboard changes (text, screenshots/images CF_DIB, and video/files CF_HDROP)
         if config.clipboard_sync && last_clip_poll.elapsed() >= Duration::from_millis(300) {
             last_clip_poll = Instant::now();
             let seq = clipboard::sequence_number();
             if seq != last_clip_seq {
-                if let Some(text) = clipboard::read_text() {
-                    last_clip_seq = seq;
-                    if !text.is_empty() && text != last_clip_text && !clients.is_empty() {
-                        last_clip_text = text.clone();
-                        let msg = Message::ClipboardText {
-                            text,
-                            seq: clip_msg_seq,
-                        };
-                        clip_msg_seq += 1;
-                        for client in clients.values() {
-                            client.send(&msg);
-                        }
-                        if let Ok(mut s) = state.lock() {
-                            s.clipboard_syncs += 1;
+                last_clip_seq = seq;
+                if !clients.is_empty() {
+                    if let Some(content) = clipboard::read_content() {
+                        match content {
+                            clipboard::ClipboardContent::Text(text) => {
+                                let h = clipboard::content_hash(text.as_bytes());
+                                if !text.is_empty() && h != last_clip_hash {
+                                    last_clip_hash = h;
+                                    let msg = Message::ClipboardText {
+                                        text,
+                                        seq: clip_msg_seq,
+                                    };
+                                    clip_msg_seq += 1;
+                                    for client in clients.values() {
+                                        client.send(&msg);
+                                    }
+                                    if let Ok(mut s) = state.lock() {
+                                        s.clipboard_syncs += 1;
+                                    }
+                                }
+                            }
+                            clipboard::ClipboardContent::ImageDib(dib) => {
+                                let h = clipboard::content_hash(&dib);
+                                if h != last_clip_hash {
+                                    last_clip_hash = h;
+                                    let kb = dib.len() / 1024;
+                                    let msg = Message::ClipboardImage {
+                                        dib,
+                                        seq: clip_msg_seq,
+                                    };
+                                    clip_msg_seq += 1;
+                                    let writers: Vec<Arc<Mutex<TcpStream>>> =
+                                        clients.values().map(|c| Arc::clone(&c.writer)).collect();
+                                    thread::spawn(move || {
+                                        for w in writers {
+                                            if let Ok(mut guard) = w.lock() {
+                                                let _ = write_message(&mut *guard, &msg);
+                                            }
+                                        }
+                                    });
+                                    if let Ok(mut s) = state.lock() {
+                                        s.clipboard_syncs += 1;
+                                        s.push_log(
+                                            LogLevel::Info,
+                                            format!("Sent clipboard image ({} KB) to client(s)", kb),
+                                        );
+                                    }
+                                }
+                            }
+                            clipboard::ClipboardContent::Files(paths) => {
+                                let h = clipboard::files_hash(&paths);
+                                if h != last_clip_hash {
+                                    last_clip_hash = h;
+                                    let count = paths.len();
+                                    let transfer_id =
+                                        now_ms().wrapping_shl(16) ^ clip_msg_seq;
+                                    clip_msg_seq += 1;
+                                    let writers: Vec<Arc<Mutex<TcpStream>>> =
+                                        clients.values().map(|c| Arc::clone(&c.writer)).collect();
+                                    clipboard::stream_files_async(paths, transfer_id, move |msg| {
+                                        let mut any_ok = false;
+                                        for w in &writers {
+                                            if let Ok(mut guard) = w.lock() {
+                                                if write_message(&mut *guard, msg).is_ok() {
+                                                    any_ok = true;
+                                                }
+                                            }
+                                        }
+                                        any_ok
+                                    });
+                                    if let Ok(mut s) = state.lock() {
+                                        s.clipboard_syncs += 1;
+                                        s.push_log(
+                                            LogLevel::Info,
+                                            format!(
+                                                "Streaming {} clipboard file(s) to client(s)...",
+                                                count
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
                         }
                     }
                 }

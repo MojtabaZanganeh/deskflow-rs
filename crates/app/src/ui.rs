@@ -1416,7 +1416,7 @@ impl DeskflowApp {
                 ui,
                 "CLIPBOARD",
                 &snap.clipboard_syncs.to_string(),
-                "UTF-8 text syncs",
+                "Text, images & files",
                 Palette::AMBER,
             );
         });
@@ -1892,8 +1892,8 @@ impl DeskflowApp {
             );
             setting_toggle_row(
                 ui,
-                "Share UTF-8 clipboard text",
-                "Bidirectionally sync copied text (supports Persian, English, Unicode).",
+                "Share clipboard (text, images & videos/files)",
+                "Bidirectionally sync copied text, screenshots/images, and copied video/image files.",
                 &mut self.config.clipboard_sync,
             );
 

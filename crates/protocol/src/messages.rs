@@ -133,6 +133,28 @@ pub enum Message {
     /// Plain-text UTF-8 clipboard update.
     ClipboardText { text: String, seq: u64 },
 
+    /// Raw Windows `CF_DIB` bitmap bytes (screenshots, copied browser/app images).
+    ClipboardImage { dib: Vec<u8>, seq: u64 },
+
+    /// Begins streaming a copied file (video, image, etc.) from `CF_HDROP`.
+    ClipboardFileBegin {
+        transfer_id: u64,
+        file_index: u32,
+        file_count: u32,
+        name: String,
+        total_size: u64,
+    },
+
+    /// Streams raw bytes for an active clipboard file transfer.
+    ClipboardFileChunk {
+        transfer_id: u64,
+        file_index: u32,
+        data: Vec<u8>,
+    },
+
+    /// Finalizes a file transfer batch and places received files onto the clipboard as `CF_HDROP`.
+    ClipboardFileEnd { transfer_id: u64, file_count: u32 },
+
     /// Synchronizes the active `LanguageSyncMode` from Server to connected Clients so
     /// changing the direction mode on the Server immediately enforces it on both PCs.
     SetLanguageSyncMode { mode: LanguageSyncMode },
