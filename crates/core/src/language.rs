@@ -350,8 +350,9 @@ mod platform {
 
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        ActivateKeyboardLayout, GetKeyboardLayout, GetKeyboardLayoutList, SendInput, HKL, INPUT,
-        INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_LMENU, VK_LSHIFT,
+        ActivateKeyboardLayout, GetAsyncKeyState, GetKeyboardLayout, GetKeyboardLayoutList,
+        SendInput, HKL, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_LMENU,
+        VK_LSHIFT,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, PostMessageW,
@@ -663,14 +664,22 @@ mod platform {
         false
     }
 
-    /// Sends a synthetic `Left Ctrl + Left Shift` press/release pair via `SendInput`.
+    /// Sends a synthetic `Left Ctrl + Left Shift` press/release pair via `SendInput`,
+    /// restoring physically held `Shift` afterwards so typing a capital letter right after
+    /// switching never drops to lowercase.
     pub fn send_ctrl_shift_pulse() {
+        let lshift_held = unsafe { (GetAsyncKeyState(0xA0) as u16 & 0x8000) != 0 };
+        let rshift_held = unsafe { (GetAsyncKeyState(0xA1) as u16 & 0x8000) != 0 };
         let make_key = |vk: u16, up: bool| INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
                     wVk: vk,
-                    wScan: if vk == 0xA2 { 0x1D } else { 0x2A },
+                    wScan: match vk {
+                        0xA2 => 0x1D,
+                        0xA1 => 0x36,
+                        _ => 0x2A,
+                    },
                     dwFlags: if up { KEYEVENTF_KEYUP } else { 0 },
                     time: 0,
                     dwExtraInfo: 0,
@@ -678,12 +687,17 @@ mod platform {
             },
         };
 
-        let inputs = [
-            make_key(0xA2, false), // VK_LCONTROL
-            make_key(VK_LSHIFT, false),
-            make_key(VK_LSHIFT, true),
-            make_key(0xA2, true),
-        ];
+        let mut inputs = Vec::with_capacity(6);
+        inputs.push(make_key(0xA2, false)); // VK_LCONTROL
+        inputs.push(make_key(VK_LSHIFT, false));
+        inputs.push(make_key(VK_LSHIFT, true));
+        inputs.push(make_key(0xA2, true));
+        if lshift_held {
+            inputs.push(make_key(0xA0, false));
+        }
+        if rshift_held {
+            inputs.push(make_key(0xA1, false));
+        }
 
         unsafe {
             SendInput(
@@ -694,14 +708,22 @@ mod platform {
         }
     }
 
-    /// Sends a synthetic `Left Alt + Left Shift` press/release pair via `SendInput`.
+    /// Sends a synthetic `Left Alt + Left Shift` press/release pair via `SendInput`,
+    /// restoring physically held `Shift` afterwards so capital letters right after switching
+    /// to English never drop to lowercase.
     pub fn send_alt_shift_pulse() {
+        let lshift_held = unsafe { (GetAsyncKeyState(0xA0) as u16 & 0x8000) != 0 };
+        let rshift_held = unsafe { (GetAsyncKeyState(0xA1) as u16 & 0x8000) != 0 };
         let make_key = |vk: u16, up: bool| INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
                     wVk: vk,
-                    wScan: 0,
+                    wScan: match vk {
+                        0xA4 => 0x38,
+                        0xA1 => 0x36,
+                        _ => 0x2A,
+                    },
                     dwFlags: if up { KEYEVENTF_KEYUP } else { 0 },
                     time: 0,
                     dwExtraInfo: 0,
@@ -709,12 +731,17 @@ mod platform {
             },
         };
 
-        let inputs = [
-            make_key(VK_LMENU, false),
-            make_key(VK_LSHIFT, false),
-            make_key(VK_LSHIFT, true),
-            make_key(VK_LMENU, true),
-        ];
+        let mut inputs = Vec::with_capacity(6);
+        inputs.push(make_key(VK_LMENU, false));
+        inputs.push(make_key(VK_LSHIFT, false));
+        inputs.push(make_key(VK_LSHIFT, true));
+        inputs.push(make_key(VK_LMENU, true));
+        if lshift_held {
+            inputs.push(make_key(0xA0, false));
+        }
+        if rshift_held {
+            inputs.push(make_key(0xA1, false));
+        }
 
         unsafe {
             SendInput(

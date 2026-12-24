@@ -697,7 +697,19 @@ pub fn run_server(
                             {
                                 if let Some(remote) = &active_remote {
                                     if let Some(c) = clients.get(&remote.client_id) {
-                                        c.send(&Message::ReleaseAllKeys);
+                                        // Only release Alt — NEVER wipe out held Shift (prevents lowercase first char after switching to EN!)
+                                        let _ = c.send(&Message::KeyEvent {
+                                            vk: 0xA4,
+                                            scan: 0x38,
+                                            extended: false,
+                                            pressed: false,
+                                        });
+                                        let _ = c.send(&Message::KeyEvent {
+                                            vk: 0xA5,
+                                            scan: 0x38,
+                                            extended: true,
+                                            pressed: false,
+                                        });
                                     }
                                 }
                                 let installed = get_installed_languages();
@@ -724,6 +736,28 @@ pub fn run_server(
                                         &config.screen_name,
                                         ok,
                                     );
+                                    // Re-assert Shift on the active Client if the user is holding it for a capital letter
+                                    if let Some(remote) = &active_remote {
+                                        if let Some(c) = clients.get(&remote.client_id) {
+                                            let (lshift, rshift) = held_shift_keys();
+                                            if lshift {
+                                                let _ = c.send(&Message::KeyEvent {
+                                                    vk: 0xA0,
+                                                    scan: 0x2A,
+                                                    extended: false,
+                                                    pressed: true,
+                                                });
+                                            }
+                                            if rshift {
+                                                let _ = c.send(&Message::KeyEvent {
+                                                    vk: 0xA1,
+                                                    scan: 0x36,
+                                                    extended: false,
+                                                    pressed: true,
+                                                });
+                                            }
+                                        }
+                                    }
                                     sync_peers_snapshot(
                                         &state,
                                         &clients,
@@ -749,7 +783,19 @@ pub fn run_server(
                             {
                                 if let Some(remote) = &active_remote {
                                     if let Some(c) = clients.get(&remote.client_id) {
-                                        c.send(&Message::ReleaseAllKeys);
+                                        // Only release Ctrl — NEVER wipe out held Shift!
+                                        let _ = c.send(&Message::KeyEvent {
+                                            vk: 0xA2,
+                                            scan: 0x1D,
+                                            extended: false,
+                                            pressed: false,
+                                        });
+                                        let _ = c.send(&Message::KeyEvent {
+                                            vk: 0xA3,
+                                            scan: 0x1D,
+                                            extended: true,
+                                            pressed: false,
+                                        });
                                     }
                                 }
                                 let installed = get_installed_languages();
@@ -779,6 +825,27 @@ pub fn run_server(
                                         &config.screen_name,
                                         ok,
                                     );
+                                    if let Some(remote) = &active_remote {
+                                        if let Some(c) = clients.get(&remote.client_id) {
+                                            let (lshift, rshift) = held_shift_keys();
+                                            if lshift {
+                                                let _ = c.send(&Message::KeyEvent {
+                                                    vk: 0xA0,
+                                                    scan: 0x2A,
+                                                    extended: false,
+                                                    pressed: true,
+                                                });
+                                            }
+                                            if rshift {
+                                                let _ = c.send(&Message::KeyEvent {
+                                                    vk: 0xA1,
+                                                    scan: 0x36,
+                                                    extended: false,
+                                                    pressed: true,
+                                                });
+                                            }
+                                        }
+                                    }
                                     sync_peers_snapshot(
                                         &state,
                                         &clients,
