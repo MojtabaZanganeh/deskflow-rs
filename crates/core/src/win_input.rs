@@ -346,6 +346,20 @@ mod platform {
     static PARK_X: AtomicI32 = AtomicI32::new(500);
     static PARK_Y: AtomicI32 = AtomicI32::new(500);
     static HOOK_ACTIVE_COUNT: AtomicU32 = AtomicU32::new(0);
+    static LAST_RAW_WHEEL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    /// Unique tag written into `dwExtraInfo` on our own `SendInput` events so low-level hooks
+    /// ignore our own synthetic input while STILL capturing Windows Precision TouchPad gestures
+    /// (two-finger scroll, pinch-to-zoom, tap-to-click) that Windows marks with `LLMHF_INJECTED`!
+    const DESKFLOW_EXTRA_INFO: usize = 0x4446_5253;
+
+    fn mono_ms() -> u64 {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
 
     /// Returns `(left_shift_held, right_shift_held)` as observed by the low-level keyboard hook.
     pub fn held_shift_keys() -> (bool, bool) {
@@ -738,7 +752,7 @@ mod platform {
             );
             if copied != u32::MAX && raw.header.dwType == RIM_TYPEMOUSE {
                 let mouse = raw.data.mouse;
-                // Only emit pure hardware relative deltas (bit 0 == 0 => MOUSE_MOVE_RELATIVE)
+                // 1. Hardware relative mouse & TouchPad pointer deltas (bit 0 == 0 => MOUSE_MOVE_RELATIVE)
                 if (mouse.usFlags & 1) == 0 && (mouse.lLastX != 0 || mouse.lLastY != 0) {
                     if let Ok(g) = HOOK_STATE.lock() {
                         if let Some(tx) = &g.tx {
@@ -748,6 +762,28 @@ mod platform {
                                 dx: mouse.lLastX,
                                 dy: mouse.lLastY,
                             });
+                        }
+                    }
+                }
+                // 2. Precision TouchPad two-finger vertical/horizontal scroll & mouse wheel deltas
+                //    (ignore synthetic SendInput events where hDevice is null).
+                if !raw.header.hDevice.is_null() {
+                    const RI_MOUSE_WHEEL: u16 = 0x0400;
+                    const RI_MOUSE_HWHEEL: u16 = 0x0800;
+                    let btn_flags = mouse.Anonymous.Anonymous.usButtonFlags;
+                    let btn_data = mouse.Anonymous.Anonymous.usButtonData;
+                    let delta = (btn_data as i16) as i32;
+                    if delta != 0 && (btn_flags & (RI_MOUSE_WHEEL | RI_MOUSE_HWHEEL)) != 0 {
+                        LAST_RAW_WHEEL_MS.store(mono_ms(), Ordering::SeqCst);
+                        let (dx, dy) = if (btn_flags & RI_MOUSE_WHEEL) != 0 {
+                            (0, delta)
+                        } else {
+                            (delta, 0)
+                        };
+                        if let Ok(g) = HOOK_STATE.lock() {
+                            if let Some(tx) = &g.tx {
+                                let _ = tx.send(RawInputEvent::MouseWheel { dx, dy });
+                            }
                         }
                     }
                 }
@@ -998,8 +1034,30 @@ mod platform {
     unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         if code >= 0 && lparam != 0 {
             let info = &*(lparam as *const MSLLHOOKSTRUCT);
-            if (info.flags & LLMHF_INJECTED) != 0 {
+            // Ignore our OWN SendInput events (tagged with DESKFLOW_EXTRA_INFO).
+            // Allow Windows Precision TouchPad synthesized events (2-finger scroll, tap, pinch-zoom)
+            // even when Windows sets LLMHF_INJECTED!
+            if info.dwExtraInfo == DESKFLOW_EXTRA_INFO {
                 return CallNextHookEx(ptr::null_mut(), code, wparam, lparam);
+            }
+            if (info.flags & LLMHF_INJECTED) != 0 {
+                let msg = wparam as u32;
+                let is_touchpad_gesture_msg = matches!(
+                    msg,
+                    WM_MOUSEWHEEL
+                        | WM_MOUSEHWHEEL
+                        | WM_LBUTTONDOWN
+                        | WM_LBUTTONUP
+                        | WM_RBUTTONDOWN
+                        | WM_RBUTTONUP
+                        | WM_MBUTTONDOWN
+                        | WM_MBUTTONUP
+                        | WM_XBUTTONDOWN
+                        | WM_XBUTTONUP
+                );
+                if !is_touchpad_gesture_msg {
+                    return CallNextHookEx(ptr::null_mut(), code, wparam, lparam);
+                }
             }
 
             let msg = wparam as u32;
@@ -1060,12 +1118,23 @@ mod platform {
                     })
                 }
                 WM_MOUSEWHEEL if capturing => {
-                    let delta = ((info.mouseData >> 16) as i16) as i32;
-                    Some(RawInputEvent::MouseWheel { dx: 0, dy: delta })
+                    // Skip duplicate if WM_INPUT already emitted this wheel event within 25ms
+                    let last = LAST_RAW_WHEEL_MS.load(Ordering::SeqCst);
+                    if mono_ms().saturating_sub(last) > 25 {
+                        let delta = ((info.mouseData >> 16) as i16) as i32;
+                        Some(RawInputEvent::MouseWheel { dx: 0, dy: delta })
+                    } else {
+                        None
+                    }
                 }
                 WM_MOUSEHWHEEL if capturing => {
-                    let delta = ((info.mouseData >> 16) as i16) as i32;
-                    Some(RawInputEvent::MouseWheel { dx: delta, dy: 0 })
+                    let last = LAST_RAW_WHEEL_MS.load(Ordering::SeqCst);
+                    if mono_ms().saturating_sub(last) > 25 {
+                        let delta = ((info.mouseData >> 16) as i16) as i32;
+                        Some(RawInputEvent::MouseWheel { dx: delta, dy: 0 })
+                    } else {
+                        None
+                    }
                 }
                 _ => None,
             };
@@ -1098,7 +1167,7 @@ mod platform {
                     mouseData: 0,
                     dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
                     time: 0,
-                    dwExtraInfo: 0,
+                    dwExtraInfo: DESKFLOW_EXTRA_INFO,
                 },
             },
         };
@@ -1120,7 +1189,7 @@ mod platform {
                     mouseData: 0,
                     dwFlags: MOUSEEVENTF_MOVE,
                     time: 0,
-                    dwExtraInfo: 0,
+                    dwExtraInfo: DESKFLOW_EXTRA_INFO,
                 },
             },
         };
@@ -1154,7 +1223,7 @@ mod platform {
                     mouseData: data,
                     dwFlags: flags,
                     time: 0,
-                    dwExtraInfo: 0,
+                    dwExtraInfo: DESKFLOW_EXTRA_INFO,
                 },
             },
         };
@@ -1178,7 +1247,7 @@ mod platform {
                         mouseData: dy as u32,
                         dwFlags: MOUSEEVENTF_WHEEL,
                         time: 0,
-                        dwExtraInfo: 0,
+                        dwExtraInfo: DESKFLOW_EXTRA_INFO,
                     },
                 },
             });
@@ -1193,7 +1262,7 @@ mod platform {
                         mouseData: dx as u32,
                         dwFlags: MOUSEEVENTF_HWHEEL,
                         time: 0,
-                        dwExtraInfo: 0,
+                        dwExtraInfo: DESKFLOW_EXTRA_INFO,
                     },
                 },
             });
@@ -1250,7 +1319,7 @@ mod platform {
                     wScan: actual_scan,
                     dwFlags: flags,
                     time: 0,
-                    dwExtraInfo: 0,
+                    dwExtraInfo: DESKFLOW_EXTRA_INFO,
                 },
             },
         };
