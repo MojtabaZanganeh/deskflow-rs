@@ -122,6 +122,11 @@ pub enum InjectAction {
         pressed: bool,
     },
     ReleaseAllKeys,
+    ReleaseServerStuckMods,
+    SetCursorPos {
+        x: i32,
+        y: i32,
+    },
     HideCursorCorner,
     RestoreCursorCenter,
     Stop,
@@ -600,6 +605,14 @@ mod platform {
                 release_all_keys();
                 true
             }
+            InjectAction::ReleaseServerStuckMods => {
+                release_server_stuck_mods();
+                true
+            }
+            InjectAction::SetCursorPos { x, y } => {
+                set_cursor_pos(x, y);
+                true
+            }
             InjectAction::HideCursorCorner => {
                 hide_cursor_to_corner();
                 true
@@ -625,6 +638,9 @@ mod platform {
         let hx = b.x + b.width - 1;
         let hy = b.y + b.height - 1;
         set_cursor_pos(hx, hy);
+        // Also emit an injected absolute move so Windows immediately hides the cursor graphic
+        // off the bottom-right edge (LLMHF_INJECTED ensures mouse_proc ignores it cleanly).
+        let _ = inject_mouse_abs_checked(1.0, 1.0);
         (hx, hy)
     }
 

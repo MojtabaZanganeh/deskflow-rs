@@ -323,12 +323,21 @@ impl DeskflowApp {
         self.engine.start(self.config.clone());
     }
 
+    fn compact_size_for_role(role: AppRole) -> Vec2 {
+        match role {
+            AppRole::Server => Vec2::new(476.0, 520.0),
+            AppRole::Client => Vec2::new(476.0, 435.0),
+        }
+    }
+
     fn set_window_mode(&mut self, ctx: &egui::Context, mode: WindowMode) {
         self.window_mode = mode;
         match mode {
             WindowMode::Compact => {
-                ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::new(440.0, 420.0)));
-                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(476.0, 475.0)));
+                ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::new(440.0, 410.0)));
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
+                    Self::compact_size_for_role(self.config.role),
+                ));
             }
             WindowMode::Full => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::new(920.0, 620.0)));
@@ -667,6 +676,9 @@ impl DeskflowApp {
                                         if resp.clicked() {
                                             self.config.role = role;
                                             let _ = self.config.save_to(&self.active_config_path());
+                                            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
+                                                Self::compact_size_for_role(role),
+                                            ));
                                         }
                                     }
                                 });

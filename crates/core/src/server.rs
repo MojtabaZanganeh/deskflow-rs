@@ -20,9 +20,8 @@ use crate::language::{
     layout_short_code, next_language_id, LanguageGuard,
 };
 use crate::win_input::{
-    get_cursor_pos, held_shift_keys, hide_cursor_to_corner, input_desktop_name,
-    release_server_stuck_mods, set_cursor_pos, set_park_point, start_hooks, sync_capture_flag,
-    virtual_screen_bounds, HookMode, RawInputEvent,
+    get_cursor_pos, held_shift_keys, input_desktop_name, set_park_point, start_hooks,
+    sync_capture_flag, virtual_screen_bounds, HookMode, InjectAction, InputInjector, RawInputEvent,
 };
 
 struct ConnectedClient {
@@ -133,6 +132,9 @@ pub fn run_server(
     let (raw_tx, raw_rx) = mpsc::channel::<RawInputEvent>();
     let capturing = Arc::new(AtomicBool::new(false));
     let mut hooks = start_hooks(HookMode::Server, raw_tx.clone(), Arc::clone(&capturing));
+    // Dedicated clean worker thread attached to the REAL active input desktop (Default / Winlogon)
+    // so hiding/restoring the Server cursor and releasing stuck Ctrl/Alt work in Service Mode!
+    let (mut srv_injector, _) = InputInjector::new();
 
     let (client_tx, client_rx) = mpsc::channel::<ClientEvent>();
     let mut next_client_id: u64 = 1;
@@ -210,10 +212,10 @@ pub fn run_server(
                         }
                         capturing.store(false, Ordering::SeqCst);
                         sync_capture_flag(false);
-                        release_server_stuck_mods();
+                        srv_injector.send(InjectAction::ReleaseServerStuckMods);
                         let cx = bounds.x + bounds.width / 2;
                         let cy = bounds.y + bounds.height / 2;
-                        set_cursor_pos(cx, cy);
+                        srv_injector.send(InjectAction::SetCursorPos { x: cx, y: cy });
                         set_active_screen(&state, &config.screen_name, &clients, None);
                         log(&state, LogLevel::Info, "Returned control to server.");
                     }
@@ -329,7 +331,7 @@ pub fn run_server(
                             active_remote = None;
                             capturing.store(false, Ordering::SeqCst);
                             sync_capture_flag(false);
-                            release_server_stuck_mods();
+                            srv_injector.send(InjectAction::ReleaseServerStuckMods);
                         }
                     }
                     clients.insert(
@@ -530,6 +532,7 @@ pub fn run_server(
         let mut batched_dx: i32 = 0;
         let mut batched_dy: i32 = 0;
         let flush_move = |active_remote: &mut Option<ActiveRemote>,
+                              srv_injector: &mut InputInjector,
                               capturing: &Arc<AtomicBool>,
                               edge_cooldown_until: &mut Instant,
                               pending_sent_count: &mut u64,
@@ -575,8 +578,11 @@ pub fn run_server(
                     *active_remote = None;
                     capturing.store(false, Ordering::SeqCst);
                     sync_capture_flag(false);
-                    release_server_stuck_mods();
-                    set_cursor_pos(return_x, return_y);
+                    srv_injector.send(InjectAction::ReleaseServerStuckMods);
+                    srv_injector.send(InjectAction::SetCursorPos {
+                        x: return_x,
+                        y: return_y,
+                    });
                     *edge_cooldown_until = Instant::now() + Duration::from_millis(120);
                     if let Some(c) = clients.get(&cid) {
                         c.send(&Message::ReleaseAllKeys);
@@ -611,8 +617,11 @@ pub fn run_server(
                         }
                         capturing.store(false, Ordering::SeqCst);
                         sync_capture_flag(false);
-                        release_server_stuck_mods();
-                        set_cursor_pos(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+                        srv_injector.send(InjectAction::ReleaseServerStuckMods);
+                        srv_injector.send(InjectAction::SetCursorPos {
+                            x: bounds.x + bounds.width / 2,
+                            y: bounds.y + bounds.height / 2,
+                        });
                         set_active_screen(&state, &config.screen_name, &clients, None);
                         log(
                             &state,
@@ -733,10 +742,10 @@ pub fn run_server(
                                     let (entry_x, entry_y) =
                                         ScreenLayout::entry_coords(edge, norm_x, norm_y);
 
-                                    release_server_stuck_mods();
+                                    srv_injector.send(InjectAction::ReleaseServerStuckMods);
                                     capturing.store(true, Ordering::SeqCst);
                                     sync_capture_flag(true);
-                                    hide_cursor_to_corner();
+                                    srv_injector.send(InjectAction::HideCursorCorner);
 
                                     let srv_lang = get_active_lang_id();
                                     let _ = client.send(&Message::ScreenEnter {
@@ -789,6 +798,7 @@ pub fn run_server(
                 RawInputEvent::MouseButton { button, pressed } => {
                     flush_move(
                         &mut active_remote,
+                        &mut srv_injector,
                         &capturing,
                         &mut edge_cooldown_until,
                         &mut pending_sent_count,
@@ -808,6 +818,7 @@ pub fn run_server(
                 RawInputEvent::MouseWheel { dx, dy } => {
                     flush_move(
                         &mut active_remote,
+                        &mut srv_injector,
                         &capturing,
                         &mut edge_cooldown_until,
                         &mut pending_sent_count,
@@ -832,6 +843,7 @@ pub fn run_server(
                 } => {
                     flush_move(
                         &mut active_remote,
+                        &mut srv_injector,
                         &capturing,
                         &mut edge_cooldown_until,
                         &mut pending_sent_count,
@@ -857,6 +869,7 @@ pub fn run_server(
         }
         flush_move(
             &mut active_remote,
+            &mut srv_injector,
             &capturing,
             &mut edge_cooldown_until,
             &mut pending_sent_count,
@@ -984,7 +997,7 @@ pub fn run_server(
                         active_remote = None;
                         capturing.store(false, Ordering::SeqCst);
                         sync_capture_flag(false);
-                        release_server_stuck_mods();
+                        srv_injector.send(InjectAction::ReleaseServerStuckMods);
                         set_active_screen(&state, &config.screen_name, &clients, None);
                     }
                 }
@@ -1005,6 +1018,7 @@ pub fn run_server(
                 let was_capturing = capturing.load(Ordering::SeqCst);
                 hooks.stop();
                 hooks = start_hooks(HookMode::Server, raw_tx.clone(), Arc::clone(&capturing));
+                let _ = srv_injector.reattach();
                 if was_capturing {
                     capturing.store(true, Ordering::SeqCst);
                     sync_capture_flag(true);
@@ -1035,7 +1049,7 @@ pub fn run_server(
         client.send(&Message::ReleaseAllKeys);
     }
     if active_remote.is_some() {
-        crate::win_input::restore_cursor_to_center();
+        srv_injector.send(InjectAction::RestoreCursorCenter);
     }
     capturing.store(false, Ordering::SeqCst);
     sync_capture_flag(false);
