@@ -325,7 +325,7 @@ impl DeskflowApp {
 
     fn compact_size_for_role(role: AppRole) -> Vec2 {
         match role {
-            AppRole::Server => Vec2::new(476.0, 520.0),
+            AppRole::Server => Vec2::new(476.0, 575.0),
             AppRole::Client => Vec2::new(476.0, 435.0),
         }
     }
@@ -377,6 +377,7 @@ impl eframe::App for DeskflowApp {
         while let Ok(ev) = self.tray.rx.try_recv() {
             match ev {
                 TrayEvent::Show => {
+                    self.set_window_mode(ctx, WindowMode::Compact);
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }

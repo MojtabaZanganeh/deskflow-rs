@@ -16,8 +16,8 @@ use deskflow_rs_protocol::{
 use crate::clipboard;
 use crate::events::{EngineCommand, EngineSnapshot, LogLevel, PeerInfo, RunState};
 use crate::language::{
-    self, apply_language_id, get_active_hkl, get_active_lang_id, get_installed_languages,
-    layout_short_code, next_language_id, LanguageGuard,
+    self, apply_language_hkl, apply_language_id, get_active_hkl, get_active_lang_id,
+    get_installed_languages, layout_short_code, next_language_id, LanguageGuard,
 };
 use crate::win_input::{
     get_cursor_pos, held_shift_keys, input_desktop_name, set_park_point, start_hooks,
@@ -143,7 +143,7 @@ pub fn run_server(
     let mut paused = false;
     let mut mouse_speed = config.client_mouse_speed.clamp(0.25, 3.0);
 
-    let mut lang_guard = LanguageGuard::new(get_active_lang_id());
+    let mut lang_guard = LanguageGuard::new_with_hkl(get_active_hkl());
     let mut pending_alt_shift_at: Option<Instant> = None;
     let mut last_lang_poll = Instant::now();
     let mut last_keepalive = Instant::now();
@@ -408,11 +408,16 @@ pub fn run_server(
                                 LanguageSyncMode::Bidirectional | LanguageSyncMode::ClientToServer
                             );
                             if allow_from_client && !lang_guard.is_stale_remote(seq) {
-                                lang_guard.mark_remote_applied(seq, lang_id);
-                                let ok = apply_language_id(lang_id, config.fallback_hotkey_pulse);
-                                let actual_lang = get_active_lang_id();
-                                // Always record the actual resulting layout so polling never bounces an old layout back
-                                lang_guard.mark_remote_applied(seq, actual_lang);
+                                lang_guard.mark_remote_applied_hkl(seq, hkl);
+                                let ok = apply_language_hkl(
+                                    lang_id,
+                                    hkl,
+                                    config.fallback_hotkey_pulse,
+                                );
+                                let actual_hkl = get_active_hkl();
+                                let actual_lang = (actual_hkl & 0xFFFF) as u16;
+                                // Always record the actual resulting HKL so polling never bounces an old layout back
+                                lang_guard.mark_remote_applied_hkl(seq, actual_hkl);
                                 if let Ok(mut s) = state.lock() {
                                     s.local_active_lang = actual_lang;
                                     s.record_language_event(source.clone(), lang_id, ok);
@@ -889,9 +894,9 @@ pub fn run_server(
         if let Some(due) = pending_alt_shift_at {
             if Instant::now() >= due {
                 pending_alt_shift_at = None;
-                let new_lang = get_active_lang_id();
                 let new_hkl = get_active_hkl();
-                let seq = lang_guard.next_local_seq(new_lang);
+                let new_lang = (new_hkl & 0xFFFF) as u16;
+                let seq = lang_guard.next_local_seq_hkl(new_hkl);
                 let msg = Message::LanguageSync {
                     lang_id: new_lang,
                     hkl: new_hkl,
@@ -915,10 +920,11 @@ pub fn run_server(
             }
         }
 
-        // 6. Poll foreground layout changes (handles taskbar / Win+Space switches too)
+        // 6. Poll foreground layout changes (handles taskbar / Win+Space / Ctrl+Shift switches too)
         if config.sync_os_layout_changes && last_lang_poll.elapsed() >= Duration::from_millis(120) {
             last_lang_poll = Instant::now();
-            let current = get_active_lang_id();
+            let current_hkl = get_active_hkl();
+            let current = (current_hkl & 0xFFFF) as u16;
             if let Ok(mut s) = state.lock() {
                 s.local_active_lang = current;
             }
@@ -926,14 +932,13 @@ pub fn run_server(
                 config.language_sync_mode,
                 LanguageSyncMode::Bidirectional | LanguageSyncMode::ServerToClient
             ) && !lang_guard.is_suppressed()
-                && current != lang_guard.last_known_lang
+                && current_hkl != lang_guard.last_known_hkl
                 && pending_alt_shift_at.is_none()
             {
-                let hkl = get_active_hkl();
-                let seq = lang_guard.next_local_seq(current);
+                let seq = lang_guard.next_local_seq_hkl(current_hkl);
                 let msg = Message::LanguageSync {
                     lang_id: current,
-                    hkl,
+                    hkl: current_hkl,
                     seq,
                     source: config.screen_name.clone(),
                 };

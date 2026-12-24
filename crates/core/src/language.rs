@@ -66,15 +66,17 @@ pub fn layout_display_name(lang_id: u16) -> &'static str {
     }
 }
 
-/// Tracks `Alt + Shift` chord presses in a low-level keyboard hook.
+/// Tracks `Alt + Shift` AND `Ctrl + Shift` chord presses in a low-level keyboard hook.
 ///
 /// Works reliably for:
-/// - Left/Right Alt + Left/Right Shift in either press order
-/// - Cancels if any non-modifier key (e.g. Tab, S, F4) is pressed during the chord
-/// - Fires once when the chord is released (matching native Windows behavior)
+/// - Left/Right Alt + Left/Right Shift in either press order (switches language)
+/// - Left/Right Ctrl + Left/Right Shift in either press order (switches layout variant)
+/// - Cancels if any non-modifier key (e.g. Tab, Esc, C, V, T) or Win key is pressed
+/// - Fires once when the chord finishes releasing (matching native Windows behavior)
 #[derive(Debug, Default)]
 pub struct AltShiftTracker {
     alt_down: bool,
+    ctrl_down: bool,
     shift_down: bool,
     chord_armed: bool,
     chord_polluted: bool,
@@ -84,6 +86,7 @@ impl AltShiftTracker {
     pub const fn new() -> Self {
         Self {
             alt_down: false,
+            ctrl_down: false,
             shift_down: false,
             chord_armed: false,
             chord_polluted: false,
@@ -103,21 +106,39 @@ impl AltShiftTracker {
     pub const VK_RWIN: u16 = 0x5C;
 
     /// Feeds a raw virtual key event. Returns `true` exactly once when a clean
-    /// `Alt + Shift` chord finishes releasing.
+    /// `Alt + Shift` or `Ctrl + Shift` chord finishes releasing.
     pub fn on_key(&mut self, vk: u16, pressed: bool) -> bool {
         let is_alt = matches!(vk, Self::VK_MENU | Self::VK_LMENU | Self::VK_RMENU);
+        let is_ctrl = matches!(vk, Self::VK_CONTROL | Self::VK_LCONTROL | Self::VK_RCONTROL);
         let is_shift = matches!(vk, Self::VK_SHIFT | Self::VK_LSHIFT | Self::VK_RSHIFT);
-        let is_other_mod = matches!(
-            vk,
-            Self::VK_CONTROL | Self::VK_LCONTROL | Self::VK_RCONTROL | Self::VK_LWIN | Self::VK_RWIN
-        );
+        let is_win = matches!(vk, Self::VK_LWIN | Self::VK_RWIN);
 
         if is_alt {
             self.alt_down = pressed;
-            if pressed && self.shift_down && !self.chord_polluted {
-                self.chord_armed = true;
+            if pressed {
+                if self.ctrl_down {
+                    // Ctrl+Alt+... is not a layout switch chord
+                    self.chord_polluted = true;
+                    self.chord_armed = false;
+                } else if self.shift_down && !self.chord_polluted {
+                    self.chord_armed = true;
+                }
+            } else {
+                return self.finish_if_ready();
             }
-            if !pressed {
+            return false;
+        }
+
+        if is_ctrl {
+            self.ctrl_down = pressed;
+            if pressed {
+                if self.alt_down {
+                    self.chord_polluted = true;
+                    self.chord_armed = false;
+                } else if self.shift_down && !self.chord_polluted {
+                    self.chord_armed = true;
+                }
+            } else {
                 return self.finish_if_ready();
             }
             return false;
@@ -125,21 +146,26 @@ impl AltShiftTracker {
 
         if is_shift {
             self.shift_down = pressed;
-            if pressed && self.alt_down && !self.chord_polluted {
-                self.chord_armed = true;
-            }
-            if !pressed {
+            if pressed {
+                let single_primary = self.alt_down ^ self.ctrl_down;
+                if single_primary && !self.chord_polluted {
+                    self.chord_armed = true;
+                } else if self.alt_down && self.ctrl_down {
+                    self.chord_polluted = true;
+                    self.chord_armed = false;
+                }
+            } else {
                 return self.finish_if_ready();
             }
             return false;
         }
 
-        if pressed && (self.alt_down || self.shift_down || is_other_mod) {
+        if pressed && (self.alt_down || self.ctrl_down || self.shift_down || is_win) {
             self.chord_polluted = true;
             self.chord_armed = false;
         }
 
-        if !self.alt_down && !self.shift_down {
+        if !self.alt_down && !self.ctrl_down && !self.shift_down {
             self.chord_polluted = false;
         }
 
@@ -152,7 +178,7 @@ impl AltShiftTracker {
 
     fn finish_if_ready(&mut self) -> bool {
         let fire = self.chord_armed && !self.chord_polluted;
-        if !self.alt_down && !self.shift_down {
+        if !self.alt_down && !self.ctrl_down && !self.shift_down {
             self.chord_armed = false;
             self.chord_polluted = false;
         } else if fire {
@@ -171,6 +197,7 @@ pub struct LanguageGuard {
     next_seq: u64,
     last_remote_seq: u64,
     pub last_known_lang: u16,
+    pub last_known_hkl: u64,
 }
 
 impl LanguageGuard {
@@ -180,12 +207,31 @@ impl LanguageGuard {
             next_seq: 1,
             last_remote_seq: 0,
             last_known_lang: initial_lang,
+            last_known_hkl: initial_lang as u64,
+        }
+    }
+
+    pub fn new_with_hkl(initial_hkl: u64) -> Self {
+        Self {
+            suppress_until: Instant::now(),
+            next_seq: 1,
+            last_remote_seq: 0,
+            last_known_lang: (initial_hkl & 0xFFFF) as u16,
+            last_known_hkl: initial_hkl,
         }
     }
 
     /// Allocates the next monotonic sequence number for an outgoing local switch.
     pub fn next_local_seq(&mut self, new_lang: u16) -> u64 {
         self.last_known_lang = new_lang;
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        seq
+    }
+
+    pub fn next_local_seq_hkl(&mut self, new_hkl: u64) -> u64 {
+        self.last_known_hkl = new_hkl;
+        self.last_known_lang = (new_hkl & 0xFFFF) as u16;
         let seq = self.next_seq;
         self.next_seq += 1;
         seq
@@ -206,6 +252,18 @@ impl LanguageGuard {
             self.next_seq = seq + 1;
         }
         self.last_known_lang = lang_id;
+        self.suppress_until = Instant::now() + Duration::from_millis(750);
+    }
+
+    pub fn mark_remote_applied_hkl(&mut self, seq: u64, hkl: u64) {
+        if seq > self.last_remote_seq {
+            self.last_remote_seq = seq;
+        }
+        if seq >= self.next_seq {
+            self.next_seq = seq + 1;
+        }
+        self.last_known_hkl = hkl;
+        self.last_known_lang = (hkl & 0xFFFF) as u16;
         self.suppress_until = Instant::now() + Duration::from_millis(750);
     }
 
@@ -392,42 +450,75 @@ mod platform {
         (get_active_hkl() & 0xFFFF) as u16
     }
 
-    /// Applies `lang_id` to the active foreground window on the REAL active input desktop
-    /// (runs on a clean worker thread with `attach_input_desktop()` so Service Mode works reliably).
-    pub fn apply_language_id(lang_id: u16, fallback_pulse: bool) -> bool {
+    /// Applies `lang_id` / optional full `hkl` (for same-language layout variants switched via `Ctrl+Shift`)
+    /// to the active foreground window on the REAL active input desktop.
+    pub fn apply_language_hkl(lang_id: u16, hkl_hint: u64, fallback_pulse: bool) -> bool {
         let handle = thread::Builder::new()
             .name("deskflow-rs-lang-apply".to_string())
             .spawn(move || {
                 attach_input_desktop();
-                apply_language_id_raw(lang_id, fallback_pulse)
+                apply_language_hkl_raw(lang_id, hkl_hint, fallback_pulse)
             });
         match handle {
             Ok(h) => h.join().unwrap_or(false),
-            Err(_) => apply_language_id_raw(lang_id, fallback_pulse),
+            Err(_) => apply_language_hkl_raw(lang_id, hkl_hint, fallback_pulse),
         }
     }
 
-    fn apply_language_id_raw(lang_id: u16, fallback_pulse: bool) -> bool {
-        let active_now = (get_active_hkl_raw() & 0xFFFF) as u16;
-        // Fast path: already on the requested language — do NOT double-toggle!
-        if (active_now & 0x03FF) == (lang_id & 0x03FF) {
+    pub fn apply_language_id(lang_id: u16, fallback_pulse: bool) -> bool {
+        apply_language_hkl(lang_id, 0, fallback_pulse)
+    }
+
+    fn apply_language_hkl_raw(lang_id: u16, hkl_hint: u64, fallback_pulse: bool) -> bool {
+        let active_hkl_now = get_active_hkl_raw();
+        let active_now = (active_hkl_now & 0xFFFF) as u16;
+        let same_primary = (active_now & 0x03FF) == (lang_id & 0x03FF);
+
+        // Fast path: already on the exact target HKL (or language if no HKL hint)
+        if hkl_hint != 0 {
+            if active_hkl_now == hkl_hint {
+                return true;
+            }
+        } else if same_primary {
             return true;
         }
 
         let installed = get_installed_languages_raw();
-        let target_hkl_val = installed
-            .iter()
-            .find(|l| l.lang_id == lang_id)
-            .or_else(|| {
-                installed
-                    .iter()
-                    .find(|l| (l.lang_id & 0x03FF) == (lang_id & 0x03FF))
-            })
-            .map(|l| l.hkl);
+        let target_hkl_val = if hkl_hint != 0 {
+            installed
+                .iter()
+                .find(|l| l.hkl == hkl_hint)
+                .or_else(|| {
+                    installed.iter().find(|l| {
+                        (l.hkl & 0xFFFF_0000) == (hkl_hint & 0xFFFF_0000)
+                            && (l.lang_id & 0x03FF) == (lang_id & 0x03FF)
+                    })
+                })
+                .or_else(|| installed.iter().find(|l| l.lang_id == lang_id))
+                .or_else(|| {
+                    installed
+                        .iter()
+                        .find(|l| (l.lang_id & 0x03FF) == (lang_id & 0x03FF))
+                })
+                .map(|l| l.hkl)
+        } else {
+            installed
+                .iter()
+                .find(|l| l.lang_id == lang_id)
+                .or_else(|| {
+                    installed
+                        .iter()
+                        .find(|l| (l.lang_id & 0x03FF) == (lang_id & 0x03FF))
+                })
+                .map(|l| l.hkl)
+        };
 
         let Some(hkl_val) = target_hkl_val else {
             return false;
         };
+        if active_hkl_now == hkl_val {
+            return true;
+        }
         let target_hkl: HKL = hkl_val as usize as HKL;
 
         unsafe {
@@ -479,22 +570,65 @@ mod platform {
             ActivateKeyboardLayout(target_hkl, 0);
         }
 
+        let matched = |cur: u64| -> bool {
+            if hkl_hint != 0 {
+                cur == hkl_val
+            } else {
+                (((cur & 0xFFFF) as u16) & 0x03FF) == (lang_id & 0x03FF)
+            }
+        };
+
         thread::sleep(Duration::from_millis(95));
-        if (((get_active_hkl_raw() & 0xFFFF) as u16) & 0x03FF) == (lang_id & 0x03FF) {
+        if matched(get_active_hkl_raw()) {
             return true;
         }
 
         if fallback_pulse {
-            for _ in 0..installed.len().min(4) {
-                send_alt_shift_pulse();
+            for _ in 0..installed.len().min(6) {
+                if same_primary && hkl_hint != 0 {
+                    send_ctrl_shift_pulse();
+                } else {
+                    send_alt_shift_pulse();
+                }
                 thread::sleep(Duration::from_millis(95));
-                if (((get_active_hkl_raw() & 0xFFFF) as u16) & 0x03FF) == (lang_id & 0x03FF) {
+                if matched(get_active_hkl_raw()) {
                     return true;
                 }
             }
         }
 
         false
+    }
+
+    /// Sends a synthetic `Left Ctrl + Left Shift` press/release pair via `SendInput`.
+    pub fn send_ctrl_shift_pulse() {
+        let make_key = |vk: u16, up: bool| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: if vk == 0xA2 { 0x1D } else { 0x2A },
+                    dwFlags: if up { KEYEVENTF_KEYUP } else { 0 },
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+
+        let inputs = [
+            make_key(0xA2, false), // VK_LCONTROL
+            make_key(VK_LSHIFT, false),
+            make_key(VK_LSHIFT, true),
+            make_key(0xA2, true),
+        ];
+
+        unsafe {
+            SendInput(
+                inputs.len() as u32,
+                inputs.as_ptr(),
+                std::mem::size_of::<INPUT>() as i32,
+            );
+        }
     }
 
     /// Sends a synthetic `Left Alt + Left Shift` press/release pair via `SendInput`.
@@ -548,16 +682,21 @@ mod platform {
         0x0409
     }
 
+    pub fn apply_language_hkl(_lang_id: u16, _hkl_hint: u64, _fallback_pulse: bool) -> bool {
+        false
+    }
+
     pub fn apply_language_id(_lang_id: u16, _fallback_pulse: bool) -> bool {
         false
     }
 
     pub fn send_alt_shift_pulse() {}
+    pub fn send_ctrl_shift_pulse() {}
 }
 
 pub use platform::{
-    apply_language_id, get_active_hkl, get_active_lang_id, get_installed_languages,
-    send_alt_shift_pulse,
+    apply_language_hkl, apply_language_id, get_active_hkl, get_active_lang_id,
+    get_installed_languages, send_alt_shift_pulse, send_ctrl_shift_pulse,
 };
 
 #[cfg(test)]
@@ -591,5 +730,25 @@ mod tests {
         assert!(!t.on_key(0x09, false));
         assert!(!t.on_key(AltShiftTracker::VK_LSHIFT, false));
         assert!(!t.on_key(AltShiftTracker::VK_LMENU, false));
+    }
+
+    #[test]
+    fn ctrl_shift_triggers_once_on_clean_release() {
+        let mut t = AltShiftTracker::default();
+        assert!(!t.on_key(AltShiftTracker::VK_LCONTROL, true));
+        assert!(!t.on_key(AltShiftTracker::VK_LSHIFT, true));
+        assert!(t.on_key(AltShiftTracker::VK_LSHIFT, false));
+        assert!(!t.on_key(AltShiftTracker::VK_LCONTROL, false));
+    }
+
+    #[test]
+    fn ctrl_shift_esc_does_not_trigger() {
+        let mut t = AltShiftTracker::default();
+        assert!(!t.on_key(AltShiftTracker::VK_LCONTROL, true));
+        assert!(!t.on_key(AltShiftTracker::VK_LSHIFT, true));
+        assert!(!t.on_key(0x1B, true)); // Esc
+        assert!(!t.on_key(0x1B, false));
+        assert!(!t.on_key(AltShiftTracker::VK_LSHIFT, false));
+        assert!(!t.on_key(AltShiftTracker::VK_LCONTROL, false));
     }
 }

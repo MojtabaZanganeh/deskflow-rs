@@ -187,7 +187,7 @@ fn main() -> eframe::Result<()> {
     };
 
     let init_size = if config.role == deskflow_rs_protocol::AppRole::Server {
-        [476.0, 520.0]
+        [476.0, 575.0]
     } else {
         [476.0, 435.0]
     };
