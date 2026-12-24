@@ -238,6 +238,8 @@ pub fn next_language_id(installed: &[LanguageInfo], current: u16) -> Option<u16>
 #[cfg(windows)]
 mod platform {
     use std::ptr;
+    use std::sync::mpsc::{self, Sender};
+    use std::sync::Mutex;
     use std::thread;
     use std::time::Duration;
 
@@ -252,11 +254,89 @@ mod platform {
     };
 
     use crate::events::LanguageInfo;
+    use crate::win_input::{
+        attach_current_thread_keep_handle, attach_input_desktop, close_desktop_handle,
+        input_desktop_name,
+    };
 
     const INPUTLANGCHANGE_SYSCHARSET: usize = 1;
 
-    /// Returns all keyboard layouts currently loaded in Windows.
-    pub fn get_installed_languages() -> Vec<LanguageInfo> {
+    enum LangReq {
+        ActiveHkl(Sender<u64>),
+        Installed(Sender<Vec<LanguageInfo>>),
+        Stop,
+    }
+
+    struct LangWorker {
+        tx: Sender<LangReq>,
+        desktop: String,
+    }
+
+    static LANG_WORKER: Mutex<Option<LangWorker>> = Mutex::new(None);
+
+    /// Runs `GetForegroundWindow` / `GetKeyboardLayout` on a persistent clean thread attached to
+    /// the REAL active input desktop (`Default` or `Winlogon`) so Service Mode never reads a stale
+    /// `0x0409` layout from `winsta0\Winlogon`!
+    fn with_lang_worker<T>(make: impl FnOnce(Sender<T>) -> LangReq, fallback: T) -> T {
+        let active_desk = input_desktop_name();
+        let (tx, rx) = mpsc::channel::<T>();
+        let req = make(tx);
+
+        let mut guard = match LANG_WORKER.lock() {
+            Ok(g) => g,
+            Err(_) => return fallback,
+        };
+
+        let need_respawn = match &*guard {
+            Some(w) => !active_desk.is_empty() && w.desktop != active_desk,
+            None => true,
+        };
+        if need_respawn {
+            if let Some(old) = guard.take() {
+                let _ = old.tx.send(LangReq::Stop);
+            }
+            let (req_tx, req_rx) = mpsc::channel::<LangReq>();
+            let (ready_tx, ready_rx) = mpsc::channel::<String>();
+            let spawned = thread::Builder::new()
+                .name("deskflow-rs-lang".to_string())
+                .spawn(move || {
+                    let (hdesk, attach) = attach_current_thread_keep_handle();
+                    let _ = ready_tx.send(attach.desktop_name);
+                    while let Ok(item) = req_rx.recv() {
+                        match item {
+                            LangReq::ActiveHkl(reply) => {
+                                let _ = reply.send(get_active_hkl_raw());
+                            }
+                            LangReq::Installed(reply) => {
+                                let _ = reply.send(get_installed_languages_raw());
+                            }
+                            LangReq::Stop => break,
+                        }
+                    }
+                    close_desktop_handle(hdesk);
+                });
+            if spawned.is_ok() {
+                let desk = ready_rx.recv_timeout(Duration::from_millis(500)).unwrap_or_default();
+                *guard = Some(LangWorker {
+                    tx: req_tx,
+                    desktop: desk,
+                });
+            }
+        }
+
+        if let Some(w) = &*guard {
+            if w.tx.send(req).is_ok() {
+                drop(guard);
+                return rx.recv_timeout(Duration::from_millis(400)).unwrap_or(fallback);
+            } else {
+                // Worker exited unexpectedly; clear so next call respawns
+                *guard = None;
+            }
+        }
+        fallback
+    }
+
+    fn get_installed_languages_raw() -> Vec<LanguageInfo> {
         unsafe {
             let count = GetKeyboardLayoutList(0, ptr::null_mut());
             if count <= 0 {
@@ -284,8 +364,7 @@ mod platform {
         }
     }
 
-    /// Returns the active HKL of the current foreground window's GUI thread.
-    pub fn get_active_hkl() -> u64 {
+    fn get_active_hkl_raw() -> u64 {
         unsafe {
             let fg = GetForegroundWindow();
             let thread_id = if !fg.is_null() {
@@ -298,22 +377,44 @@ mod platform {
         }
     }
 
+    /// Returns all keyboard layouts currently loaded in Windows (attached to active desktop).
+    pub fn get_installed_languages() -> Vec<LanguageInfo> {
+        with_lang_worker(LangReq::Installed, vec![LanguageInfo::from_lang_id(0x0409)])
+    }
+
+    /// Returns the active HKL of the foreground window on the active input desktop.
+    pub fn get_active_hkl() -> u64 {
+        with_lang_worker(LangReq::ActiveHkl, 0x0409_0409)
+    }
+
     /// Returns the active Windows LANGID (low 16 bits of the foreground window's HKL).
     pub fn get_active_lang_id() -> u16 {
         (get_active_hkl() & 0xFFFF) as u16
     }
 
-    /// Applies the specified `lang_id` to the active foreground window (and its focused child).
-    ///
-    /// Checks first if the foreground thread is already using `lang_id` to avoid
-    /// double-toggling when a forwarded `Alt+Shift` already switched the layout.
+    /// Applies `lang_id` to the active foreground window on the REAL active input desktop
+    /// (runs on a clean worker thread with `attach_input_desktop()` so Service Mode works reliably).
     pub fn apply_language_id(lang_id: u16, fallback_pulse: bool) -> bool {
+        let handle = thread::Builder::new()
+            .name("deskflow-rs-lang-apply".to_string())
+            .spawn(move || {
+                attach_input_desktop();
+                apply_language_id_raw(lang_id, fallback_pulse)
+            });
+        match handle {
+            Ok(h) => h.join().unwrap_or(false),
+            Err(_) => apply_language_id_raw(lang_id, fallback_pulse),
+        }
+    }
+
+    fn apply_language_id_raw(lang_id: u16, fallback_pulse: bool) -> bool {
+        let active_now = (get_active_hkl_raw() & 0xFFFF) as u16;
         // Fast path: already on the requested language — do NOT double-toggle!
-        if (get_active_lang_id() & 0x03FF) == (lang_id & 0x03FF) {
+        if (active_now & 0x03FF) == (lang_id & 0x03FF) {
             return true;
         }
 
-        let installed = get_installed_languages();
+        let installed = get_installed_languages_raw();
         let target_hkl_val = installed
             .iter()
             .find(|l| l.lang_id == lang_id)
@@ -337,7 +438,6 @@ mod platform {
                 0
             };
 
-            // Find the exact focused child window inside the foreground thread
             let mut focused: HWND = ptr::null_mut();
             let mut gti = GUITHREADINFO {
                 cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
@@ -376,22 +476,19 @@ mod platform {
                 );
             }
 
-            // Also update our own process thread layout so tray/GUI stays in sync
             ActivateKeyboardLayout(target_hkl, 0);
         }
 
-        // Wait for Windows/app to finish processing WM_INPUTLANGCHANGEREQUEST
         thread::sleep(Duration::from_millis(95));
-        if (get_active_lang_id() & 0x03FF) == (lang_id & 0x03FF) {
+        if (((get_active_hkl_raw() & 0xFFFF) as u16) & 0x03FF) == (lang_id & 0x03FF) {
             return true;
         }
 
         if fallback_pulse {
-            // Try up to installed.len() pulses so we land on the exact requested language
             for _ in 0..installed.len().min(4) {
                 send_alt_shift_pulse();
                 thread::sleep(Duration::from_millis(95));
-                if (get_active_lang_id() & 0x03FF) == (lang_id & 0x03FF) {
+                if (((get_active_hkl_raw() & 0xFFFF) as u16) & 0x03FF) == (lang_id & 0x03FF) {
                     return true;
                 }
             }

@@ -20,8 +20,9 @@ use crate::language::{
     layout_short_code, next_language_id, LanguageGuard,
 };
 use crate::win_input::{
-    get_cursor_pos, hide_cursor_to_corner, input_desktop_name, set_cursor_pos, set_park_point,
-    start_hooks, sync_capture_flag, virtual_screen_bounds, HookMode, RawInputEvent,
+    get_cursor_pos, held_shift_keys, hide_cursor_to_corner, input_desktop_name,
+    release_server_stuck_mods, set_cursor_pos, set_park_point, start_hooks, sync_capture_flag,
+    virtual_screen_bounds, HookMode, RawInputEvent,
 };
 
 struct ConnectedClient {
@@ -209,6 +210,7 @@ pub fn run_server(
                         }
                         capturing.store(false, Ordering::SeqCst);
                         sync_capture_flag(false);
+                        release_server_stuck_mods();
                         let cx = bounds.x + bounds.width / 2;
                         let cy = bounds.y + bounds.height / 2;
                         set_cursor_pos(cx, cy);
@@ -295,6 +297,22 @@ pub fn run_server(
                     writer,
                 } => {
                     layout.ensure_client(&name, width, height);
+                    // Evict any stale/half-open prior connection with the same screen name so we
+                    // never route ScreenEnter/mouse moves into a dead zombie socket after client reboot!
+                    let stale_ids: Vec<u64> = clients
+                        .iter()
+                        .filter(|(_, c)| c.name.eq_ignore_ascii_case(&name))
+                        .map(|(&cid, _)| cid)
+                        .collect();
+                    for old_id in stale_ids {
+                        clients.remove(&old_id);
+                        if active_remote.as_ref().is_some_and(|r| r.client_id == old_id) {
+                            active_remote = None;
+                            capturing.store(false, Ordering::SeqCst);
+                            sync_capture_flag(false);
+                            release_server_stuck_mods();
+                        }
+                    }
                     clients.insert(
                         id,
                         ConnectedClient {
@@ -538,6 +556,7 @@ pub fn run_server(
                     *active_remote = None;
                     capturing.store(false, Ordering::SeqCst);
                     sync_capture_flag(false);
+                    release_server_stuck_mods();
                     set_cursor_pos(return_x, return_y);
                     *edge_cooldown_until = Instant::now() + Duration::from_millis(120);
                     if let Some(c) = clients.get(&cid) {
@@ -573,6 +592,7 @@ pub fn run_server(
                         }
                         capturing.store(false, Ordering::SeqCst);
                         sync_capture_flag(false);
+                        release_server_stuck_mods();
                         set_cursor_pos(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
                         set_active_screen(&state, &config.screen_name, &clients, None);
                         log(
@@ -694,6 +714,7 @@ pub fn run_server(
                                     let (entry_x, entry_y) =
                                         ScreenLayout::entry_coords(edge, norm_x, norm_y);
 
+                                    release_server_stuck_mods();
                                     capturing.store(true, Ordering::SeqCst);
                                     sync_capture_flag(true);
                                     hide_cursor_to_corner();
@@ -704,6 +725,24 @@ pub fn run_server(
                                         norm_y: entry_y,
                                         active_lang: srv_lang,
                                     });
+                                    // Preserve held Shift keys across screen transitions
+                                    let (lshift, rshift) = held_shift_keys();
+                                    if lshift {
+                                        let _ = client.send(&Message::KeyEvent {
+                                            vk: 0xA0,
+                                            scan: 0x2A,
+                                            extended: false,
+                                            pressed: true,
+                                        });
+                                    }
+                                    if rshift {
+                                        let _ = client.send(&Message::KeyEvent {
+                                            vk: 0xA1,
+                                            scan: 0x36,
+                                            extended: false,
+                                            pressed: true,
+                                        });
+                                    }
 
                                     active_remote = Some(ActiveRemote {
                                         client_id: cid,
@@ -903,12 +942,38 @@ pub fn run_server(
             }
         }
 
-        // 8. Periodic keep-alive ping
+        // 8. Periodic keep-alive ping (evict dead/half-open client sockets immediately on write error)
         if last_keepalive.elapsed() >= Duration::from_secs(2) {
             last_keepalive = Instant::now();
             let ping = Message::KeepAlive { ts_ms: now_ms() };
-            for client in clients.values() {
-                client.send(&ping);
+            let mut dead_ids: Vec<u64> = Vec::new();
+            for (&cid, client) in &clients {
+                if !client.send(&ping) {
+                    dead_ids.push(cid);
+                }
+            }
+            if !dead_ids.is_empty() {
+                for dead_id in dead_ids {
+                    if let Some(removed) = clients.remove(&dead_id) {
+                        log(
+                            &state,
+                            LogLevel::Warn,
+                            format!("Client '{}' dropped (keep-alive write failed).", removed.name),
+                        );
+                    }
+                    if active_remote.as_ref().is_some_and(|r| r.client_id == dead_id) {
+                        active_remote = None;
+                        capturing.store(false, Ordering::SeqCst);
+                        sync_capture_flag(false);
+                        release_server_stuck_mods();
+                        set_active_screen(&state, &config.screen_name, &clients, None);
+                    }
+                }
+                sync_peers_snapshot(
+                    &state,
+                    &clients,
+                    active_remote.as_ref().map(|r| r.client_id),
+                );
             }
         }
 

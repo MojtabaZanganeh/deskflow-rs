@@ -289,12 +289,12 @@ mod platform {
         RAWINPUTHEADER, RIDEV_INPUTSINK, RID_INPUT, RIM_TYPEMOUSE,
     };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-        KEYEVENTF_KEYUP, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
-        MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
-        MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
-        MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, VK_CONTROL, VK_ESCAPE, VK_LCONTROL,
-        VK_LMENU, VK_MENU, VK_RCONTROL, VK_RMENU, VK_SCROLL,
+        MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
+        KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
+        MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+        MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
+        MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, VK_CONTROL, VK_ESCAPE,
+        VK_LCONTROL, VK_LMENU, VK_MENU, VK_RCONTROL, VK_RMENU, VK_SCROLL,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
@@ -331,9 +331,64 @@ mod platform {
     });
 
     static CAPTURING: AtomicBool = AtomicBool::new(false);
+    static SHIFT_L_DOWN: AtomicBool = AtomicBool::new(false);
+    static SHIFT_R_DOWN: AtomicBool = AtomicBool::new(false);
+    static CTRL_DOWN: AtomicBool = AtomicBool::new(false);
+    static ALT_DOWN: AtomicBool = AtomicBool::new(false);
     static PARK_X: AtomicI32 = AtomicI32::new(500);
     static PARK_Y: AtomicI32 = AtomicI32::new(500);
     static HOOK_ACTIVE_COUNT: AtomicU32 = AtomicU32::new(0);
+
+    /// Returns `(left_shift_held, right_shift_held)` as observed by the low-level keyboard hook.
+    pub fn held_shift_keys() -> (bool, bool) {
+        (
+            SHIFT_L_DOWN.load(Ordering::SeqCst),
+            SHIFT_R_DOWN.load(Ordering::SeqCst),
+        )
+    }
+
+    /// Sends synthetic `KEYUP` events for Ctrl/Alt on the local Server OS if Windows or the hook
+    /// believes they may still be latched down (prevents stuck Ctrl-zooming on scroll).
+    pub fn release_server_stuck_mods() {
+        let ctrl_was_down = CTRL_DOWN.swap(false, Ordering::SeqCst);
+        let alt_was_down = ALT_DOWN.swap(false, Ordering::SeqCst);
+        let mut inputs: Vec<INPUT> = Vec::with_capacity(4);
+        let push_up = |list: &mut Vec<INPUT>, vk: u16, scan: u16, ext: bool| {
+            let mut flags = KEYEVENTF_KEYUP;
+            if ext {
+                flags |= KEYEVENTF_EXTENDEDKEY;
+            }
+            list.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: vk,
+                        wScan: scan,
+                        dwFlags: flags,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            });
+        };
+        if ctrl_was_down {
+            push_up(&mut inputs, 0xA2, 0x1D, false); // VK_LCONTROL
+            push_up(&mut inputs, 0xA3, 0x1D, true);  // VK_RCONTROL
+        }
+        if alt_was_down {
+            push_up(&mut inputs, 0xA4, 0x38, false); // VK_LMENU
+            push_up(&mut inputs, 0xA5, 0x38, true);  // VK_RMENU
+        }
+        if !inputs.is_empty() {
+            unsafe {
+                SendInput(
+                    inputs.len() as u32,
+                    inputs.as_ptr(),
+                    std::mem::size_of::<INPUT>() as i32,
+                );
+            }
+        }
+    }
 
     /// Enables physical-pixel DPI awareness so `GetSystemMetrics`, `GetCursorPos`,
     /// `SetCursorPos`, and `WH_MOUSE_LL` (`MSLLHOOKSTRUCT.pt`) all share exact physical coordinates
@@ -573,11 +628,15 @@ mod platform {
         (hx, hy)
     }
 
-    /// Moves the cursor back to the visible center of the virtual desktop
-    /// (called on startup, disconnect, or shutdown so the pointer is never stuck hidden).
+    /// Moves the cursor back to the visible center of the virtual desktop AND emits a real
+    /// `SendInput` mouse move so Windows 10/11 renders the cursor immediately after boot/login.
     pub fn restore_cursor_to_center() {
         let b = virtual_screen_bounds();
-        set_cursor_pos(b.x + b.width / 2, b.y + b.height / 2);
+        let cx = b.x + b.width / 2;
+        let cy = b.y + b.height / 2;
+        set_cursor_pos(cx, cy);
+        let _ = inject_mouse_abs_checked(0.5, 0.5);
+        let _ = inject_mouse_rel_checked(1, 0);
     }
 
     unsafe extern "system" fn raw_input_wnd_proc(
@@ -782,9 +841,19 @@ mod platform {
             if let Ok(mut g) = HOOK_STATE.lock() {
                 if matches!(vk, VK_CONTROL | VK_LCONTROL | VK_RCONTROL) {
                     g.ctrl_down = pressed;
+                    CTRL_DOWN.store(pressed, Ordering::SeqCst);
                 }
                 if matches!(vk, VK_MENU | VK_LMENU | VK_RMENU) {
                     g.alt_down = pressed;
+                    ALT_DOWN.store(pressed, Ordering::SeqCst);
+                }
+                if vk == 0xA0 {
+                    SHIFT_L_DOWN.store(pressed, Ordering::SeqCst);
+                } else if vk == 0xA1 {
+                    SHIFT_R_DOWN.store(pressed, Ordering::SeqCst);
+                } else if vk == 0x10 && !pressed {
+                    SHIFT_L_DOWN.store(false, Ordering::SeqCst);
+                    SHIFT_R_DOWN.store(false, Ordering::SeqCst);
                 }
 
                 // Emergency return hotkey: Ctrl + Alt + Esc
@@ -811,6 +880,10 @@ mod platform {
                     }
                 }
 
+                let is_mod_vk = matches!(
+                    vk,
+                    0x10 | 0xA0 | 0xA1 | 0x11 | 0xA2 | 0xA3 | 0x12 | 0xA4 | 0xA5 | 0x5B | 0x5C
+                );
                 if g.mode == HookMode::Server && CAPTURING.load(Ordering::SeqCst) {
                     if let Some(tx) = &g.tx {
                         let _ = tx.send(RawInputEvent::Key {
@@ -820,7 +893,9 @@ mod platform {
                             pressed,
                         });
                     }
-                    suppress = true;
+                    // NEVER swallow modifier KEYUP events on the Server OS so Ctrl/Alt/Shift/Win
+                    // can never get stuck down (e.g. Ctrl-zooming on scroll).
+                    suppress = !(is_mod_vk && released);
                 }
             }
 
@@ -1051,9 +1126,27 @@ mod platform {
     }
 
     /// Injects a keyboard event and tracks held keys so they can be released safely.
+    /// Explicitly normalizes modifier scan codes & extended flags (fixes RSHIFT/LSHIFT drops).
     pub fn inject_key_checked(vk: u16, scan: u16, extended: bool, pressed: bool) -> bool {
+        let (actual_scan, actual_ext) = match vk {
+            0xA0 => (if scan != 0 { scan } else { 0x2A }, false), // VK_LSHIFT
+            0xA1 => (if scan != 0 { scan } else { 0x36 }, false), // VK_RSHIFT
+            0xA2 => (if scan != 0 { scan } else { 0x1D }, false), // VK_LCONTROL
+            0xA3 => (if scan != 0 { scan } else { 0x1D }, true),  // VK_RCONTROL
+            0xA4 => (if scan != 0 { scan } else { 0x38 }, false), // VK_LMENU
+            0xA5 => (if scan != 0 { scan } else { 0x38 }, true),  // VK_RMENU
+            _ => {
+                let s = if scan != 0 {
+                    scan
+                } else {
+                    unsafe { MapVirtualKeyW(vk as u32, 0) as u16 }
+                };
+                (s, extended)
+            }
+        };
+
         let mut flags = 0u32;
-        if extended {
+        if actual_ext {
             flags |= KEYEVENTF_EXTENDEDKEY;
         }
         if !pressed {
@@ -1065,7 +1158,7 @@ mod platform {
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
                     wVk: vk,
-                    wScan: scan,
+                    wScan: actual_scan,
                     dwFlags: flags,
                     time: 0,
                     dwExtraInfo: 0,
@@ -1077,8 +1170,8 @@ mod platform {
 
         if let Ok(mut g) = HOOK_STATE.lock() {
             if pressed {
-                if !g.pressed_keys.contains(&(vk, scan, extended)) {
-                    g.pressed_keys.push((vk, scan, extended));
+                if !g.pressed_keys.contains(&(vk, actual_scan, actual_ext)) {
+                    g.pressed_keys.push((vk, actual_scan, actual_ext));
                 }
             } else {
                 g.pressed_keys.retain(|&(v, _, _)| v != vk);
@@ -1165,6 +1258,10 @@ mod platform {
     pub fn attach_input_desktop() -> bool {
         false
     }
+    pub fn held_shift_keys() -> (bool, bool) {
+        (false, false)
+    }
+    pub fn release_server_stuck_mods() {}
     pub fn hide_cursor_to_corner() -> (i32, i32) {
         (0, 0)
     }
@@ -1191,9 +1288,10 @@ mod platform {
 }
 
 pub use platform::{
-    attach_input_desktop, ensure_dpi_aware, get_cursor_pos, hide_cursor_to_corner, inject_key,
+    attach_current_thread_keep_handle, attach_input_desktop, close_desktop_handle,
+    ensure_dpi_aware, get_cursor_pos, held_shift_keys, hide_cursor_to_corner, inject_key,
     inject_mouse_abs, inject_mouse_button, inject_mouse_rel, inject_mouse_wheel,
-    input_desktop_name, primary_screen_bounds, release_all_keys, restore_cursor_to_center,
-    set_cursor_pos, set_park_point, start_hooks, stop_hook_thread, sync_capture_flag,
-    virtual_screen_bounds,
+    input_desktop_name, primary_screen_bounds, release_all_keys, release_server_stuck_mods,
+    restore_cursor_to_center, set_cursor_pos, set_park_point, start_hooks, stop_hook_thread,
+    sync_capture_flag, virtual_screen_bounds,
 };
