@@ -5,6 +5,7 @@ use std::ptr;
 use std::sync::OnceLock;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use super::{get_cursor_pos, sync_capture_flag, virtual_screen_bounds, HookMode};
@@ -88,6 +89,11 @@ unsafe fn cover(hwnd: HWND, (x, y): (i32, i32)) -> bool {
     if SetWindowPos(hwnd, HWND_TOPMOST, x, y, 1, 1, SWP_NOACTIVATE | SWP_SHOWWINDOW) == 0 {
         return false;
     }
+    // Like Deskflow's deskLeave, keep the client cursor owned by the hider
+    // while it is over this pixel. There is no clipping of local movement.
+    if GetWindowLongW(hwnd, SERVER) == 0 && GetCapture() != hwnd {
+        SetCapture(hwnd);
+    }
     SetCursor(blank_cursor());
     true
 }
@@ -96,6 +102,9 @@ unsafe fn restore(hwnd: HWND) {
     let count = SetWindowLongW(hwnd, HIDE_COUNT, 0);
     if count > 0 {
         KillTimer(hwnd, WATCH_POINTER);
+        if GetCapture() == hwnd {
+            ReleaseCapture();
+        }
         SetCursor(LoadCursorW(ptr::null_mut(), IDC_ARROW));
         ShowWindow(hwnd, SW_HIDE);
         for _ in 0..count {
@@ -150,7 +159,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_NCHITTEST if hidden => return HTCLIENT as LRESULT,
         WM_SETCURSOR | WM_MOUSEMOVE if hidden => {
             SetCursor(blank_cursor());
-            return 1;
+            return (msg == WM_SETCURSOR) as LRESULT;
         }
         WM_TIMER if hidden && wp == WATCH_POINTER => {
             // SendInput can be submitted before Windows applies the final move.
@@ -213,7 +222,8 @@ mod tests {
         for _ in 0..10 {
             std::thread::sleep(Duration::from_millis(10));
             assert_eq!(get_cursor_pos(), (x, y));
-            assert!(hidden(), "visible cursor left at ({x}, {y})");
+            assert!(hidden(), "visible cursor left at ({x}, {y}), covered={}, count={}",
+                covered(), unsafe { GetWindowLongW(hooks.cursor_window as HWND, HIDE_COUNT) });
         }
     }
 
@@ -270,10 +280,14 @@ mod tests {
         }
         // A local mouse movement must dismiss the client hider on its own.
         set_cursor_pos(100, 150);
-        wait_for(|| !hidden());
+        wait_for(|| !hidden() && unsafe { IsWindowVisible(client.cursor_window as HWND) == 0 });
         assert_eq!(get_cursor_pos(), (100, 150));
         assert!(client.hide_client_cursor(None));
         assert_hidden_at(&client, (100, 150));
+        // A second leave may race the timer that dismisses the previous hider.
+        set_cursor_pos(101, 150);
+        assert!(client.hide_client_cursor(None));
+        assert_hidden_at(&client, (101, 150));
         client.stop();
         wait_for(|| !hidden());
 
