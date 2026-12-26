@@ -22,6 +22,7 @@ use crate::language::{
 use crate::win_input::{
     get_cursor_pos, held_shift_keys, input_desktop_name, set_park_point, start_hooks,
     sync_capture_flag, virtual_screen_bounds, HookMode, InjectAction, InputInjector, RawInputEvent,
+    ScreenBounds,
 };
 
 struct ConnectedClient {
@@ -48,6 +49,40 @@ impl ConnectedClient {
         if let Ok(w) = self.writer.lock() {
             let _ = w.shutdown(Shutdown::Both);
         }
+    }
+}
+
+fn refresh_server_bounds(
+    bounds: &mut ScreenBounds,
+    current: ScreenBounds,
+    layout: &mut ScreenLayout,
+    server_name: &str,
+) -> bool {
+    if *bounds == current {
+        return false;
+    }
+    *bounds = current;
+    layout.ensure_server(server_name, current.width, current.height);
+    true
+}
+
+fn edge_at(bounds: ScreenBounds, x: i32, y: i32) -> Option<Edge> {
+    // A queued event can still refer to the previous desktop after a resize.
+    let x = x - bounds.x;
+    let y = y - bounds.y;
+    if !(0..bounds.width).contains(&x) || !(0..bounds.height).contains(&y) {
+        return None;
+    }
+    if x >= bounds.width - 3 {
+        Some(Edge::Right)
+    } else if x <= 2 {
+        Some(Edge::Left)
+    } else if y >= bounds.height - 3 {
+        Some(Edge::Bottom)
+    } else if y <= 2 {
+        Some(Edge::Top)
+    } else {
+        None
     }
 }
 
@@ -166,6 +201,24 @@ pub fn run_server(
     let mut first_raw: Option<RawInputEvent> = None;
 
     while !stop_flag.load(Ordering::SeqCst) {
+        // Resolution and monitor positions can change without a desktop switch.
+        // Use one geometry snapshot for this batch, including entry and return.
+        if refresh_server_bounds(
+            &mut bounds,
+            virtual_screen_bounds(),
+            &mut layout,
+            &config.screen_name,
+        ) {
+            log(
+                &state,
+                LogLevel::Info,
+                format!(
+                    "Server desktop bounds changed to {}x{} at ({}, {}).",
+                    bounds.width, bounds.height, bounds.x, bounds.y
+                ),
+            );
+        }
+
         // 1. Accept incoming client connections
         loop {
             match listener.accept() {
@@ -971,20 +1024,7 @@ pub fn run_server(
                         batched_dx += dx;
                         batched_dy += dy;
                     } else if !clients.is_empty() && Instant::now() >= edge_cooldown_until {
-                        // Refresh bounds lazily only if screen edge hit checks are active
-                        let hit_edge = if x >= bounds.x + bounds.width - 3 {
-                            Some(Edge::Right)
-                        } else if x <= bounds.x + 2 {
-                            Some(Edge::Left)
-                        } else if y >= bounds.y + bounds.height - 3 {
-                            Some(Edge::Bottom)
-                        } else if y <= bounds.y + 2 {
-                            Some(Edge::Top)
-                        } else {
-                            None
-                        };
-
-                        if let Some(edge) = hit_edge {
+                        if let Some(edge) = edge_at(bounds, x, y) {
                             let matched_node = layout
                                 .neighbor_matching(&config.screen_name, edge, |n| {
                                     clients.values().any(|c| c.name == n.name)
@@ -1358,7 +1398,6 @@ pub fn run_server(
                     capturing.store(true, Ordering::SeqCst);
                     sync_capture_flag(true);
                 }
-                bounds = virtual_screen_bounds();
                 log(
                     &state,
                     LogLevel::Info,
@@ -1596,5 +1635,67 @@ fn set_active_screen(
 fn log(state: &Arc<Mutex<EngineSnapshot>>, level: LogLevel, msg: impl Into<String>) {
     if let Ok(mut s) = state.lock() {
         s.push_log(level, msg);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn right_edge_tracks_resolution_changes_without_reconnecting() {
+        let mut layout = ScreenLayout::default_pair("SERVER", "CLIENT");
+        let hd = ScreenBounds {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let uhd = ScreenBounds {
+            width: 3840,
+            height: 2160,
+            ..hd
+        };
+        let mut bounds = uhd;
+        layout.ensure_server("SERVER", uhd.width, uhd.height);
+        assert_eq!(edge_at(bounds, 1919, 540), None);
+
+        assert!(refresh_server_bounds(&mut bounds, hd, &mut layout, "SERVER"));
+        let edge = edge_at(bounds, 1919, 540).unwrap();
+        assert_eq!(edge, Edge::Right);
+        assert_eq!(layout.neighbor("SERVER", edge).unwrap().name, "CLIENT");
+        assert_eq!(layout.nodes[0].width, 1920);
+        assert_eq!(edge_at(bounds, 3839, 540), None);
+        assert!(!refresh_server_bounds(&mut bounds, hd, &mut layout, "SERVER"));
+
+        assert!(refresh_server_bounds(&mut bounds, uhd, &mut layout, "SERVER"));
+        assert_eq!(edge_at(bounds, 1919, 540), None);
+        assert_eq!(edge_at(bounds, 3839, 540), Some(Edge::Right));
+        assert_eq!(layout.nodes[0].height, 2160);
+        assert_eq!(layout.nodes[1].width, 1920);
+    }
+
+    #[test]
+    fn moving_the_virtual_origin_updates_all_four_edges() {
+        let mut layout = ScreenLayout::default_pair("SERVER", "CLIENT");
+        let mut bounds = ScreenBounds {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let moved = ScreenBounds {
+            x: -960,
+            y: -540,
+            ..bounds
+        };
+        assert!(refresh_server_bounds(
+            &mut bounds, moved, &mut layout, "SERVER"
+        ));
+        assert_eq!(edge_at(bounds, -960, 0), Some(Edge::Left));
+        assert_eq!(edge_at(bounds, 959, 0), Some(Edge::Right));
+        assert_eq!(edge_at(bounds, 0, -540), Some(Edge::Top));
+        assert_eq!(edge_at(bounds, 0, 539), Some(Edge::Bottom));
+        assert_eq!(edge_at(bounds, 0, 0), None);
     }
 }
