@@ -119,6 +119,7 @@ mod tests {
             ..Default::default()
         };
         let size = DeskflowApp::compact_size_for_role(AppRole::Server);
+        let mut measurements = Vec::new();
         for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
             let ctx = egui::Context::default();
             crate::theme::apply_theme(&ctx);
@@ -133,10 +134,16 @@ mod tests {
                     let scroll = app.render_compact(ctx, &snap, 0.0);
                     let content = scroll.content_size.y;
                     let height = scroll.inner_rect.height();
-                    assert!(content <= height, "scale={scale}, language_only={language_only}, content={content}, available={height}");
+                    measurements.push((scale, language_only, content, height - content));
                 });
             }
         }
+        // The panel already supplies a 16 pt bottom margin. Leave at most
+        // one extra line of spacing for rounding across Windows scale factors.
+        assert!(
+            measurements.iter().all(|&(_, _, _, gap)| (0.0..=10.0).contains(&gap)),
+            "Compact server (scale, language_only, content height, remaining space): {measurements:?}"
+        );
     }
 }
 
@@ -383,8 +390,7 @@ impl DeskflowApp {
 
     pub(crate) fn compact_size_for_role(role: AppRole) -> Vec2 {
         match role {
-            // Leave room for the sharing switch and its spacing above the peer summary.
-            AppRole::Server => Vec2::new(476.0, 632.0),
+            AppRole::Server => Vec2::new(476.0, 590.0),
             AppRole::Client => Vec2::new(476.0, 480.0),
         }
     }
