@@ -110,6 +110,20 @@ impl RemotePointer {
             return None;
         }
         let distance = (excess.round() as i32 - 1).max(inset.clamp(1, 100));
+        Some(self.server_pixel(bounds, distance))
+    }
+
+    /// A forced return at a corner must clear both edges to avoid immediately
+    /// handing control to a different neighbor on the next local mouse event.
+    pub(super) fn forced_return(&self, bounds: ScreenBounds, inset: i32) -> (i32, i32) {
+        let (x, y) = self.server_pixel(bounds, inset.clamp(1, 100));
+        let interior = |p: i32, origin: i32, size: i32| {
+            if size < 3 { p } else { p.clamp(origin + 1, origin + size - 2) }
+        };
+        (interior(x, bounds.x, bounds.width), interior(y, bounds.y, bounds.height))
+    }
+
+    fn server_pixel(&self, bounds: ScreenBounds, distance: i32) -> (i32, i32) {
         let sx = pixel(fraction(self.x.round() as i32, self.width), bounds.width);
         let sy = pixel(fraction(self.y.round() as i32, self.height), bounds.height);
         let (rx, ry) = match self.edge {
@@ -118,10 +132,10 @@ impl RemotePointer {
             Edge::Bottom => (sx, bounds.height - 1 - distance),
             Edge::Top => (sx, distance),
         };
-        Some((
+        (
             bounds.x + rx.clamp(0, bounds.width - 1),
             bounds.y + ry.clamp(0, bounds.height - 1),
-        ))
+        )
     }
 }
 
@@ -188,6 +202,25 @@ mod tests {
             assert_eq!(p.advance(2 * dx, 2 * dy, 1.0, b, 1), Some(back));
             assert_eq!(p.take_move(), Some(entry));
         }
+    }
+
+    #[test]
+    fn forced_return_clears_both_edges_and_preserves_parallel_motion() {
+        let b = ScreenBounds { x: -960, y: -540, width: 1920, height: 1080 };
+        for (edge, x, y, expected) in [
+            (Edge::Right, 959, -540, (955, -539)),
+            (Edge::Left, -960, 539, (-956, 538)),
+            (Edge::Top, -960, -540, (-959, -536)),
+            (Edge::Bottom, 959, 539, (958, 535)),
+        ] {
+            let p = RemotePointer::enter(edge, b, x, y, b.width, b.height);
+            let (rx, ry) = p.forced_return(b, 4);
+            assert_eq!((rx, ry), expected);
+            assert_eq!(edges_at(b, rx, ry).next(), None);
+        }
+        let mut p = RemotePointer::enter(Edge::Right, b, 959, -540, b.width, b.height);
+        assert_eq!(p.advance(100, 50, 1.0, b, 1), None);
+        assert_eq!(p.forced_return(b, 1), (958, -490));
     }
 
     #[test]

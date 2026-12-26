@@ -303,6 +303,8 @@ fn run_client_session(
     }
     let mut last_desktop_poll = Instant::now();
     let mut is_entered = false;
+    // The server may send the final move, release and leave in separate reads.
+    let mut last_abs = None;
     let mut pending_recv_count: u64 = 0;
     let mut last_stats_flush = Instant::now();
     let mut first_net_msg: Option<Message> = None;
@@ -424,7 +426,8 @@ fn run_client_session(
                     is_entered = true;
                     injector.send(InjectAction::EnsureClientCursor);
                     // Move to the new entry pixel before uncovering the previous exit.
-                    pending_abs = Some((norm_x, norm_y));
+                    last_abs = Some((norm_x, norm_y));
+                    pending_abs = last_abs;
                     flush_abs(&mut pending_abs, &mut injector, hooks, &mut current_desktop);
                     injector.flush();
                     hooks.set_cursor_hidden(false);
@@ -452,7 +455,7 @@ fn run_client_session(
                     if is_entered {
                         is_entered = false;
                         injector.flush();
-                        if !hooks.set_cursor_hidden(true) {
+                        if !hooks.hide_client_cursor(last_abs.take()) {
                             if let Ok(mut s) = state.lock() {
                                 s.push_log(LogLevel::Warn, "Could not hide the client cursor at the exit pixel.");
                             }
@@ -466,9 +469,11 @@ fn run_client_session(
                     }
                 }
                 Message::MouseMoveAbs { norm_x, norm_y } => {
-                    pending_abs = Some((norm_x, norm_y));
+                    last_abs = Some((norm_x, norm_y));
+                    pending_abs = last_abs;
                 }
                 Message::MouseMoveRel { dx, dy } => {
+                    last_abs = None;
                     flush_abs(&mut pending_abs, &mut injector, hooks, &mut current_desktop);
                     if let Some(res) = injector.send(InjectAction::MouseRel { dx, dy }) {
                         if res.attached && !res.desktop_name.is_empty() && res.desktop_name != current_desktop {
@@ -587,6 +592,7 @@ fn run_client_session(
                         last_clip_hash = 0;
                         if language_only {
                             pending_abs = None;
+                            last_abs = None;
                             if is_entered {
                                 is_entered = false;
                                 injector.send(InjectAction::ReleaseAllKeys);

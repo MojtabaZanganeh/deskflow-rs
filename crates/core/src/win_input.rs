@@ -9,6 +9,11 @@ use deskflow_rs_protocol::MouseBtn;
 #[cfg(windows)]
 mod cursor;
 
+#[cfg(windows)]
+fn absolute_units(norm: f32) -> i32 {
+    (norm.clamp(0.0, 1.0) * 65535.0).round() as i32
+}
+
 /// Virtual desktop bounds in physical pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScreenBounds {
@@ -67,6 +72,8 @@ pub enum RawInputEvent {
     CtrlShiftTriggered,
     /// Fired when `Ctrl + Alt + Esc` is pressed on the server (emergency return).
     EmergencyReturn,
+    /// Queue boundary after a manual or emergency return moved the pointer inside.
+    LocalReturnComplete,
     /// Fired when `Scroll Lock` is pressed on the server (pause/resume sharing).
     TogglePause,
 }
@@ -107,6 +114,16 @@ impl HookHandle {
         return cursor::set_hidden(self.cursor_window, hidden);
         #[cfg(not(windows))]
         { let _ = hidden; true }
+    }
+
+    /// A late final absolute move must not uncover the inactive client pointer.
+    pub fn hide_client_cursor(&self, last_abs: Option<(f32, f32)>) -> bool {
+        #[cfg(windows)]
+        if let Some((x, y)) = last_abs {
+            return cursor::hide_after_move(self.cursor_window, x, y);
+        }
+        let _ = last_abs;
+        self.set_cursor_hidden(true)
     }
 
     pub fn is_capturing(&self) -> bool {
@@ -161,7 +178,6 @@ pub enum InjectAction {
         x: i32,
         y: i32,
     },
-    RestoreCursorCenter,
     EnsureClientCursor,
 }
 
@@ -675,10 +691,6 @@ mod platform {
                 set_cursor_pos(x, y);
                 true
             }
-            InjectAction::RestoreCursorCenter => {
-                restore_cursor_to_center();
-                true
-            }
             InjectAction::EnsureClientCursor => {
                 ensure_client_cursor_visible();
                 true
@@ -742,17 +754,6 @@ mod platform {
                 }
             }
         }
-    }
-
-    /// Moves the cursor back to the visible center of the virtual desktop AND emits a real
-    /// `SendInput` mouse move so Windows 10/11 renders the cursor immediately after boot/login.
-    pub fn restore_cursor_to_center() {
-        let b = virtual_screen_bounds();
-        let cx = b.x + b.width / 2;
-        let cy = b.y + b.height / 2;
-        set_cursor_pos(cx, cy);
-        let _ = inject_mouse_abs_checked(0.5, 0.5);
-        let _ = inject_mouse_rel_checked(1, 0);
     }
 
     unsafe extern "system" fn raw_input_wnd_proc(
@@ -849,7 +850,7 @@ mod platform {
                 };
 
                 // Hidden message-only window receiving unclamped Raw Input mouse deltas
-                // while the pointer is hidden on the primary monitor.
+                // while the server pointer is hidden at the exit pixel.
                 let raw_hwnd = if mode == HookMode::Server {
                     let cls: Vec<u16> = "DeskflowRSRawInputClass"
                         .encode_utf16()
@@ -1168,8 +1169,8 @@ mod platform {
 
     /// Injects an absolute mouse move using normalized `(0.0..=1.0)` coordinates.
     pub fn inject_mouse_abs_checked(norm_x: f32, norm_y: f32) -> bool {
-        let nx = (norm_x.clamp(0.0, 1.0) * 65535.0).round() as i32;
-        let ny = (norm_y.clamp(0.0, 1.0) * 65535.0).round() as i32;
+        let nx = super::absolute_units(norm_x);
+        let ny = super::absolute_units(norm_y);
         let input = INPUT {
             r#type: INPUT_MOUSE,
             Anonymous: INPUT_0 {
@@ -1444,7 +1445,6 @@ mod platform {
     }
     pub fn release_server_stuck_mods() {}
     pub fn ensure_client_cursor_visible() {}
-    pub fn restore_cursor_to_center() {}
     pub fn start_hooks(
         _mode: HookMode,
         _tx: Sender<RawInputEvent>,
@@ -1471,6 +1471,6 @@ pub use platform::{
     ensure_client_cursor_visible, ensure_dpi_aware, get_cursor_pos, held_shift_keys,
     inject_key, inject_mouse_abs, inject_mouse_button, inject_mouse_rel,
     inject_mouse_wheel, input_desktop_name, primary_screen_bounds, release_all_keys,
-    release_server_stuck_mods, restore_cursor_to_center, set_cursor_pos,
+    release_server_stuck_mods, set_cursor_pos,
     start_hooks, stop_hook_thread, sync_capture_flag, virtual_screen_bounds,
 };

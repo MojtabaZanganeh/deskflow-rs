@@ -21,7 +21,7 @@ use crate::language::{
 };
 use crate::win_input::{
     held_shift_keys, input_desktop_name, start_hooks,
-    virtual_screen_bounds, HookMode, InjectAction, InputInjector, RawInputEvent,
+    virtual_screen_bounds, HookHandle, HookMode, InjectAction, InputInjector, RawInputEvent,
     ScreenBounds,
 };
 
@@ -93,6 +93,14 @@ struct ActiveRemote {
     client_id: u64,
     client_name: String,
     pointer: RemotePointer,
+}
+
+fn restore_server_pointer(hooks: &HookHandle, injector: &mut InputInjector, (x, y): (i32, i32)) {
+    if !hooks.return_at(x, y) {
+        injector.send(InjectAction::SetCursorPos { x, y });
+        injector.flush();
+    }
+    injector.send(InjectAction::ReleaseServerStuckMods);
 }
 
 fn now_ms() -> u64 {
@@ -177,6 +185,7 @@ pub fn run_server(
     let mut pending_sent_count: u64 = 0;
     let mut last_stats_flush = Instant::now();
     let mut first_raw: Option<RawInputEvent> = None;
+    let mut returning_locally = false;
 
     while !stop_flag.load(Ordering::SeqCst) {
         // Resolution and monitor positions can change without a desktop switch.
@@ -279,15 +288,13 @@ pub fn run_server(
                 }
                 EngineCommand::ReturnToServer => {
                     if let Some(remote) = active_remote.take() {
+                        let back = remote.pointer.forced_return(bounds, config.edge_deadzone_px);
+                        restore_server_pointer(&hooks, &mut srv_injector, back);
+                        returning_locally = raw_tx.send(RawInputEvent::LocalReturnComplete).is_ok();
                         if let Some(c) = clients.get(&remote.client_id) {
                             c.send(&Message::ReleaseAllKeys);
                             c.send(&Message::ScreenLeave);
                         }
-                        hooks.set_capturing(false);
-                        srv_injector.send(InjectAction::ReleaseServerStuckMods);
-                        let cx = bounds.x + bounds.width / 2;
-                        let cy = bounds.y + bounds.height / 2;
-                        srv_injector.send(InjectAction::SetCursorPos { x: cx, y: cy });
                         set_active_screen(&state, &config.screen_name, &clients, None);
                         log(&state, LogLevel::Info, "Returned control to server.");
                     }
@@ -743,16 +750,13 @@ pub fn run_server(
             match ev {
                 RawInputEvent::EmergencyReturn => {
                     if let Some(remote) = active_remote.take() {
+                        let back = remote.pointer.forced_return(bounds, config.edge_deadzone_px);
+                        restore_server_pointer(&hooks, &mut srv_injector, back);
+                        returning_locally = raw_tx.send(RawInputEvent::LocalReturnComplete).is_ok();
                         if let Some(c) = clients.get(&remote.client_id) {
                             c.send(&Message::ReleaseAllKeys);
                             c.send(&Message::ScreenLeave);
                         }
-                        hooks.set_capturing(false);
-                        srv_injector.send(InjectAction::ReleaseServerStuckMods);
-                        srv_injector.send(InjectAction::SetCursorPos {
-                            x: bounds.x + bounds.width / 2,
-                            y: bounds.y + bounds.height / 2,
-                        });
                         set_active_screen(&state, &config.screen_name, &clients, None);
                         log(
                             &state,
@@ -968,10 +972,7 @@ pub fn run_server(
                         // Include the exact exit pixel even if a fast move skipped over it.
                         flush_move(&mut active_remote, &mut pending_sent_count);
                         if let Some(remote) = active_remote.take() {
-                            if !hooks.return_at(x, y) {
-                                srv_injector.send(InjectAction::SetCursorPos { x, y });
-                            }
-                            srv_injector.send(InjectAction::ReleaseServerStuckMods);
+                            restore_server_pointer(&hooks, &mut srv_injector, (x, y));
                             if let Some(c) = clients.get(&remote.client_id) {
                                 c.send(&Message::ReleaseAllKeys);
                                 c.send(&Message::ScreenLeave);
@@ -983,6 +984,10 @@ pub fn run_server(
                         }
                     }
                 }
+                // Ctrl+Alt+Esc unblocks the mouse in the hook immediately. Ignore
+                // edge samples queued before the return, without a timed cooldown.
+                RawInputEvent::LocalReturnComplete => returning_locally = false,
+                RawInputEvent::MousePosition { .. } if returning_locally => continue,
                 RawInputEvent::MousePosition { x, y } => {
                     if !paused && !config.language_only && active_remote.is_none() && !clients.is_empty() {
                         let (x, y) = hook_pixel(bounds, x, y);
@@ -1349,9 +1354,6 @@ pub fn run_server(
         client.shutdown();
     }
     clients.clear();
-    if active_remote.is_some() {
-        srv_injector.send(InjectAction::RestoreCursorCenter);
-    }
     hooks.set_capturing(false);
     hooks.stop();
     log(&state, LogLevel::Info, "Server stopped.");

@@ -62,7 +62,6 @@ fn run_service_agent() {
                     ServiceIpcCmd::Stop => {
                         desired_running = false;
                         engine.stop();
-                        deskflow_rs_core::win_input::restore_cursor_to_center();
                     }
                     ServiceIpcCmd::Restart => {
                         config = AppConfig::load_from(&cfg_path);
