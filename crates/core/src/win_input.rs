@@ -369,7 +369,7 @@ mod platform {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-        GetCursorPos, GetSystemMetrics, PostThreadMessageW, RegisterClassW,
+        GetCursorPos, GetMessageW, GetSystemMetrics, PostThreadMessageW, RegisterClassW,
         SetCursorPos, SetProcessDPIAware, SetWindowsHookExW, SystemParametersInfoW,
         TranslateMessage, UnhookWindowsHookEx, HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT,
         LLKHF_EXTENDED, LLKHF_INJECTED, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, SM_CXSCREEN,
@@ -911,7 +911,7 @@ mod platform {
                 };
 
                 let _ = tid_tx.send((tid, cursor_window as isize));
-                while super::cursor::next_message(cursor_window, &mut msg) {
+                while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
                     TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }

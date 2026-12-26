@@ -1,7 +1,6 @@
 //! The hook thread owns the hider, its message pump and the ShowCursor counter.
 //! Raw Input supplies server deltas even at a screen boundary. On both PCs
 //! move the 1x1 hider under the pointer and leave the pointer where it exited.
-use std::cell::Cell;
 use std::ptr;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -15,7 +14,7 @@ use super::{get_cursor_pos, sync_capture_flag, virtual_screen_bounds, HookMode};
 const SET_HIDDEN: u32 = WM_APP + 37;
 const RETURN_AT: u32 = WM_APP + 38;
 const HIDE_AFTER_MOVE: u32 = WM_APP + 39;
-const CURSOR_CHANGED: u32 = WM_APP + 40;
+const CHECK_HIDDEN: u32 = WM_APP + 40;
 const WATCH_POINTER: usize = 1;
 // Four i32 slots in the window's private storage, indexed in bytes.
 const SERVER: i32 = 0;
@@ -23,33 +22,28 @@ const HIDE_COUNT: i32 = 4;
 const EXIT_X: i32 = 8;
 const EXIT_Y: i32 = 12;
 
-// A window that owned the cursor before a switch can still process a queued
-// WM_SETCURSOR several milliseconds later. Keep the hook pump responsive to
-// input and recheck the pointer between messages during this short interval.
-thread_local! {
-    static SETTLING: Cell<Option<Instant>> = const { Cell::new(None) };
-}
-
-unsafe fn start_settling(hwnd: HWND) {
-    SETTLING.set(Some(Instant::now() + Duration::from_millis(50)));
-    // The hide request is synchronous. Wake a GetMessageW already in progress.
-    PostMessageW(hwnd, CURSOR_CHANGED, 0, 0);
-}
-
-pub(super) unsafe fn next_message(hwnd: HWND, msg: &mut MSG) -> bool {
-    while SETTLING.get().is_some_and(|until| Instant::now() < until) {
-        if !pointer_hidden() {
-            SendMessageW(hwnd, CURSOR_CHANGED, 0, 0);
+// The previous window may still have a pending WM_SETCURSOR after the popup
+// becomes visible. As in Deskflow's deskLeave, let Windows finish the change.
+// Verify on the hook desktop over consecutive samples before acknowledging
+// the handoff. Only the caller waits. The hook continues collecting raw input.
+unsafe fn confirm_hidden(hwnd: HWND) -> bool {
+    let deadline = Instant::now() + Duration::from_millis(90);
+    let mut consecutive = 0;
+    loop {
+        std::thread::sleep(Duration::from_millis(8));
+        match SendMessageW(hwnd, CHECK_HIDDEN, 0, 0) {
+            0 => return false, // local input or the hook stopped
+            1 => consecutive = 0, // the previous cursor was still visible
+            _ => consecutive += 1,
         }
-        if PeekMessageW(msg, ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
-            return msg.message != WM_QUIT;
+        if consecutive == 2 {
+            return true;
         }
-        // Only idle between checks if the queue was empty. Do not stall the
-        // low-level mouse hook or delay forwarding the first remote deltas.
-        MsgWaitForMultipleObjectsEx(0, ptr::null(), 1, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        if Instant::now() >= deadline {
+            SendMessageW(hwnd, SET_HIDDEN, 0, 0);
+            return false;
+        }
     }
-    SETTLING.set(None);
-    GetMessageW(msg, ptr::null_mut(), 0, 0) > 0
 }
 
 
@@ -94,7 +88,10 @@ pub(super) unsafe fn create(mode: HookMode) -> HWND {
 
 pub(super) fn set_hidden(handle: isize, hidden: bool) -> bool {
     // Wait for the owning thread before sending the next absolute mouse move.
-    handle != 0 && unsafe { SendMessageW(handle as HWND, SET_HIDDEN, hidden as usize, 0) != 0 }
+    handle != 0 && unsafe {
+        SendMessageW(handle as HWND, SET_HIDDEN, hidden as usize, 0) != 0
+            && (!hidden || confirm_hidden(handle as HWND))
+    }
 }
 
 pub(super) fn return_at(handle: isize, x: i32, y: i32) -> bool {
@@ -107,7 +104,10 @@ pub(super) fn hide_after_move(handle: isize, x: f32, y: f32) -> bool {
     let b = virtual_screen_bounds();
     let x = b.x + pixel(x, b.width);
     let y = b.y + pixel(y, b.height);
-    handle != 0 && unsafe { SendMessageW(handle as HWND, HIDE_AFTER_MOVE, x as usize, y as isize) != 0 }
+    handle != 0 && unsafe {
+        SendMessageW(handle as HWND, HIDE_AFTER_MOVE, x as usize, y as isize) != 0
+            && confirm_hidden(handle as HWND)
+    }
 }
 
 unsafe fn pointer_hidden() -> bool {
@@ -135,7 +135,6 @@ unsafe fn restore(hwnd: HWND) {
     let count = SetWindowLongW(hwnd, HIDE_COUNT, 0);
     if count > 0 {
         KillTimer(hwnd, WATCH_POINTER);
-        SETTLING.set(None);
         if GetCapture() == hwnd {
             ReleaseCapture();
         }
@@ -187,7 +186,6 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 if server { sync_capture_flag(false); }
                 return 0;
             }
-            start_settling(hwnd);
             return 1;
         }
         WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
@@ -196,7 +194,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             SetCursor(blank_cursor());
             return (msg == WM_SETCURSOR) as LRESULT;
         }
-        WM_TIMER | CURSOR_CHANGED if hidden && (msg == CURSOR_CHANGED || wp == WATCH_POINTER) => {
+        WM_TIMER | CHECK_HIDDEN if hidden && (msg == CHECK_HIDDEN || wp == WATCH_POINTER) => {
             // SendInput can be submitted before Windows applies the final move.
             // Follow that one pixel, but give a local client mouse control at once.
             let pos = get_cursor_pos();
@@ -211,11 +209,14 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             if moved || WindowFromPoint(POINT { x: pos.0, y: pos.1 }) != hwnd {
                 if !cover(hwnd, pos) {
                     restore(hwnd);
+                    return 0;
                 }
             } else if !pointer_hidden() {
                 SetCursor(blank_cursor());
+            } else {
+                return 2;
             }
-            return 0;
+            return 1;
         }
         WM_DISPLAYCHANGE if hidden => {
             if !server || !cover(hwnd, get_cursor_pos()) {
