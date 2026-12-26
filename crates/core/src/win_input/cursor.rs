@@ -89,12 +89,18 @@ unsafe fn cover(hwnd: HWND, (x, y): (i32, i32)) -> bool {
     if SetWindowPos(hwnd, HWND_TOPMOST, x, y, 1, 1, SWP_NOACTIVATE | SWP_SHOWWINDOW) == 0 {
         return false;
     }
-    // Like Deskflow's deskLeave, keep the client cursor owned by the hider
-    // while it is over this pixel. There is no clipping of local movement.
-    if GetWindowLongW(hwnd, SERVER) == 0 && GetCapture() != hwnd {
+    // Like Deskflow's deskLeave, keep the cursor owned by the hider while
+    // it is over this pixel. There is no clipping of local movement.
+    if GetCapture() != hwnd {
         SetCapture(hwnd);
     }
     SetCursor(blank_cursor());
+    // Re-evaluate the hit target after raising the popup. Without a mouse
+    // event a pending WM_SETCURSOR for the previous window can win the race.
+    // Never pull a moving mouse back to an old coordinate.
+    if get_cursor_pos() == (x, y) {
+        SetCursorPos(x, y);
+    }
     true
 }
 
@@ -219,11 +225,12 @@ mod tests {
     fn assert_hidden_at(hooks: &HookHandle, (x, y): (i32, i32)) {
         let covered = || unsafe { WindowFromPoint(POINT { x, y }) as isize == hooks.cursor_window };
         wait_for(|| get_cursor_pos() == (x, y) && covered() && hidden());
-        for _ in 0..10 {
+        for sample in 1..=10 {
             std::thread::sleep(Duration::from_millis(10));
             assert_eq!(get_cursor_pos(), (x, y));
-            assert!(hidden(), "visible cursor left at ({x}, {y}), covered={}, count={}",
-                covered(), unsafe { GetWindowLongW(hooks.cursor_window as HWND, HIDE_COUNT) });
+            assert!(hidden(), "visible cursor left at ({x}, {y}), sample={sample}, covered={}, count={}, server={}",
+                covered(), unsafe { GetWindowLongW(hooks.cursor_window as HWND, HIDE_COUNT) },
+                unsafe { GetWindowLongW(hooks.cursor_window as HWND, SERVER) });
         }
     }
 
