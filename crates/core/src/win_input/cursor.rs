@@ -4,9 +4,9 @@
 use std::cell::Cell;
 use std::ptr;
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -23,39 +23,35 @@ const HIDE_COUNT: i32 = 4;
 const EXIT_X: i32 = 8;
 const EXIT_Y: i32 = 12;
 
-// Out-of-context WinEvents are delivered to the registering hook thread.
-// Listen only while hidden. The timer remains a fallback on other desktops.
+// A window that owned the cursor before a switch can still process a queued
+// WM_SETCURSOR several milliseconds later. Keep the hook pump responsive to
+// input and recheck the pointer between messages during this short interval.
 thread_local! {
-    static HIDER: Cell<HWND> = const { Cell::new(ptr::null_mut()) };
-    static WATCHES: Cell<[HWINEVENTHOOK; 2]> = const { Cell::new([ptr::null_mut(); 2]) };
+    static SETTLING: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
-unsafe extern "system" fn cursor_changed(
-    _: HWINEVENTHOOK, _: u32, _: HWND, object: i32, _: i32, _: u32, _: u32,
-) {
-    if object == OBJID_CURSOR as i32 {
-        let hwnd = HIDER.get();
-        if !hwnd.is_null() {
-            PostMessageW(hwnd, CURSOR_CHANGED, 0, 0);
+unsafe fn start_settling(hwnd: HWND) {
+    SETTLING.set(Some(Instant::now() + Duration::from_millis(50)));
+    // The hide request is synchronous. Wake a GetMessageW already in progress.
+    PostMessageW(hwnd, CURSOR_CHANGED, 0, 0);
+}
+
+pub(super) unsafe fn next_message(hwnd: HWND, msg: &mut MSG) -> bool {
+    while SETTLING.get().is_some_and(|until| Instant::now() < until) {
+        if !pointer_hidden() {
+            SendMessageW(hwnd, CURSOR_CHANGED, 0, 0);
         }
-    }
-}
-
-unsafe fn watch_cursor(hwnd: HWND) {
-    HIDER.set(hwnd);
-    WATCHES.set([EVENT_OBJECT_SHOW, EVENT_OBJECT_NAMECHANGE].map(|event| {
-        SetWinEventHook(event, event, ptr::null_mut(), Some(cursor_changed), 0, 0, WINEVENT_OUTOFCONTEXT)
-    }));
-}
-
-unsafe fn stop_watching() {
-    HIDER.set(ptr::null_mut());
-    for hook in WATCHES.replace([ptr::null_mut(); 2]) {
-        if !hook.is_null() {
-            UnhookWinEvent(hook);
+        if PeekMessageW(msg, ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+            return msg.message != WM_QUIT;
         }
+        // Only idle between checks if the queue was empty. Do not stall the
+        // low-level mouse hook or delay forwarding the first remote deltas.
+        MsgWaitForMultipleObjectsEx(0, ptr::null(), 1, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
     }
+    SETTLING.set(None);
+    GetMessageW(msg, ptr::null_mut(), 0, 0) > 0
 }
+
 
 // Like the registered window class, this transparent cursor lives for the
 // lifetime of the process. It also covers Windows resetting it on hit-testing.
@@ -139,7 +135,7 @@ unsafe fn restore(hwnd: HWND) {
     let count = SetWindowLongW(hwnd, HIDE_COUNT, 0);
     if count > 0 {
         KillTimer(hwnd, WATCH_POINTER);
-        stop_watching();
+        SETTLING.set(None);
         if GetCapture() == hwnd {
             ReleaseCapture();
         }
@@ -175,7 +171,6 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             SetWindowLongW(hwnd, EXIT_X, exit.0);
             SetWindowLongW(hwnd, EXIT_Y, exit.1);
             if !hidden {
-                watch_cursor(hwnd);
                 let mut count = 1;
                 while ShowCursor(0) >= 0 && count < 10 {
                     count += 1;
@@ -192,6 +187,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 if server { sync_capture_flag(false); }
                 return 0;
             }
+            start_settling(hwnd);
             return 1;
         }
         WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
@@ -237,7 +233,6 @@ mod tests {
     use super::*;
     use crate::win_input::{ensure_dpi_aware, set_cursor_pos, start_hooks, HookHandle, InjectAction, InputInjector};
     use std::sync::{atomic::AtomicBool, mpsc, Arc};
-    use std::time::{Duration, Instant};
 
     fn wait_for(check: impl Fn() -> bool) {
         let start = Instant::now();
