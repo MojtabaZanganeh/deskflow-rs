@@ -113,6 +113,15 @@ pub struct TrayHandle {
 }
 
 impl TrayHandle {
+    #[cfg(test)]
+    pub fn disconnected() -> Self {
+        Self {
+            rx: mpsc::channel().1,
+            #[cfg(windows)]
+            thread_id: 0,
+        }
+    }
+
     pub fn spawn(ctx: egui::Context) -> Self {
         let (tx, rx) = mpsc::channel();
         #[cfg(windows)]

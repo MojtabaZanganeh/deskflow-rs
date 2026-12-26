@@ -188,7 +188,7 @@ mod tests {
         ensure_dpi_aware();
         let original = get_cursor_pos();
         let b = primary_screen_bounds();
-        let (tx, _rx) = mpsc::channel();
+        let (tx, rx) = mpsc::channel();
         let mut client = start_hooks(HookMode::ClientPassive, tx.clone(), Arc::new(AtomicBool::new(false)));
         let (mut input, _) = InputInjector::new();
         for i in 0..12 {
@@ -223,5 +223,9 @@ mod tests {
         }
         drop(server);
         set_cursor_pos(original.0, original.1);
+        for event in rx.try_iter() {
+            assert!(!matches!(event, crate::win_input::RawInputEvent::MouseDelta { .. }),
+                "A cursor warp produced remote motion: {event:?}");
+        }
     }
 }

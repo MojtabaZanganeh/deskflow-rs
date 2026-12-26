@@ -94,6 +94,52 @@ pub struct DeskflowApp {
     local_ips: Vec<String>,
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_server_fits_with_a_connected_peer() {
+        let config = AppConfig {
+            role: AppRole::Server,
+            auto_start_engine: false,
+            auto_check_updates: false,
+            ..Default::default()
+        };
+        let mut app = DeskflowApp::new(config, TrayHandle::disconnected());
+        app.local_ips = vec!["192.168.100.100".to_owned()];
+        app.service_status = ServiceStatus::Running;
+        let snap = EngineSnapshot {
+            run_state: RunState::Listening,
+            peers: vec![deskflow_rs_core::PeerInfo {
+                name: "CLIENT".into(), addr: "192.168.100.101".into(),
+                width: 1920, height: 1080, active_lang: 0x0409,
+                installed_langs: vec![0x0409], rtt_ms: Some(12), is_focused: false,
+            }],
+            ..Default::default()
+        };
+        let size = DeskflowApp::compact_size_for_role(AppRole::Server);
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            let ctx = egui::Context::default();
+            crate::theme::apply_theme(&ctx);
+            for language_only in [false, true] {
+                app.config.language_only = language_only;
+                let mut input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    ..Default::default()
+                };
+                input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+                let _ = ctx.run(input, |ctx| {
+                    let scroll = app.render_compact(ctx, &snap, 0.0);
+                    let content = scroll.content_size.y;
+                    let height = scroll.inner_rect.height();
+                    assert!(content <= height, "scale={scale}, language_only={language_only}, content={content}, available={height}");
+                });
+            }
+        }
+    }
+}
+
 impl DeskflowApp {
     pub fn new(mut config: AppConfig, tray: TrayHandle) -> Self {
         // Keep UI toggle synchronized with the real Windows Registry Run key
@@ -567,7 +613,9 @@ impl eframe::App for DeskflowApp {
 }
 
 impl DeskflowApp {
-    fn render_compact(&mut self, ctx: &egui::Context, snap: &EngineSnapshot, pulse_phase: f32) {
+    fn render_compact(&mut self, ctx: &egui::Context, snap: &EngineSnapshot, pulse_phase: f32)
+        -> egui::scroll_area::ScrollAreaOutput<()>
+    {
         let running = self.is_active_running(snap);
         let restarting = self.restarting_until.is_some();
 
@@ -941,8 +989,8 @@ impl DeskflowApp {
                                 },
                             );
                         });
-                    });
-            });
+                    })
+            }).inner
     }
 
     fn render_sidebar(&mut self, ui: &mut Ui, snap: &EngineSnapshot, pulse_phase: f32) {
