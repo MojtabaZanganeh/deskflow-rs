@@ -95,12 +95,9 @@ unsafe fn cover(hwnd: HWND, (x, y): (i32, i32)) -> bool {
         SetCapture(hwnd);
     }
     SetCursor(blank_cursor());
-    // Re-evaluate the hit target after raising the popup. Without a mouse
-    // event a pending WM_SETCURSOR for the previous window can win the race.
-    // Never pull a moving mouse back to an old coordinate.
-    if get_cursor_pos() == (x, y) {
-        SetCursorPos(x, y);
-    }
+    // Ask Windows to refresh the hit target without warping the pointer.
+    // This tagged zero-delta event produces no remote motion in either hook.
+    super::inject_mouse_rel(0, 0);
     true
 }
 
@@ -225,13 +222,23 @@ mod tests {
     fn assert_hidden_at(hooks: &HookHandle, (x, y): (i32, i32)) {
         let covered = || unsafe { WindowFromPoint(POINT { x, y }) as isize == hooks.cursor_window };
         wait_for(|| get_cursor_pos() == (x, y) && covered() && hidden());
-        for sample in 1..=10 {
+        let mut visible_samples = Vec::new();
+        for sample in 1..=15 {
             std::thread::sleep(Duration::from_millis(10));
             assert_eq!(get_cursor_pos(), (x, y));
-            assert!(hidden(), "visible cursor left at ({x}, {y}), sample={sample}, covered={}, count={}, server={}",
-                covered(), unsafe { GetWindowLongW(hooks.cursor_window as HWND, HIDE_COUNT) },
-                unsafe { GetWindowLongW(hooks.cursor_window as HWND, SERVER) });
+            if !hidden() {
+                unsafe {
+                    let mut info: CURSORINFO = std::mem::zeroed();
+                    info.cbSize = std::mem::size_of::<CURSORINFO>() as u32;
+                    GetCursorInfo(&mut info);
+                    visible_samples.push((sample, info.hCursor as usize, covered()));
+                }
+            }
         }
+        assert!(visible_samples.is_empty(), "visible cursor left at ({x}, {y}), samples={visible_samples:?}, blank={}, arrow={}, count={}, server={}",
+            unsafe { blank_cursor() as usize }, unsafe { LoadCursorW(ptr::null_mut(), IDC_ARROW) as usize },
+            unsafe { GetWindowLongW(hooks.cursor_window as HWND, HIDE_COUNT) },
+            unsafe { GetWindowLongW(hooks.cursor_window as HWND, SERVER) });
     }
 
     #[test]
