@@ -1,10 +1,12 @@
 //! The hook thread owns the hider, its message pump and the ShowCursor counter.
 //! Raw Input supplies server deltas even at a screen boundary. On both PCs
 //! move the 1x1 hider under the pointer and leave the pointer where it exited.
+use std::cell::Cell;
 use std::ptr;
 use std::sync::OnceLock;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -13,12 +15,47 @@ use super::{get_cursor_pos, sync_capture_flag, virtual_screen_bounds, HookMode};
 const SET_HIDDEN: u32 = WM_APP + 37;
 const RETURN_AT: u32 = WM_APP + 38;
 const HIDE_AFTER_MOVE: u32 = WM_APP + 39;
+const CURSOR_CHANGED: u32 = WM_APP + 40;
 const WATCH_POINTER: usize = 1;
 // Four i32 slots in the window's private storage, indexed in bytes.
 const SERVER: i32 = 0;
 const HIDE_COUNT: i32 = 4;
 const EXIT_X: i32 = 8;
 const EXIT_Y: i32 = 12;
+
+// Out-of-context WinEvents are delivered to the registering hook thread.
+// Listen only while hidden. The timer remains a fallback on other desktops.
+thread_local! {
+    static HIDER: Cell<HWND> = const { Cell::new(ptr::null_mut()) };
+    static WATCHES: Cell<[HWINEVENTHOOK; 2]> = const { Cell::new([ptr::null_mut(); 2]) };
+}
+
+unsafe extern "system" fn cursor_changed(
+    _: HWINEVENTHOOK, _: u32, _: HWND, object: i32, _: i32, _: u32, _: u32,
+) {
+    if object == OBJID_CURSOR as i32 {
+        let hwnd = HIDER.get();
+        if !hwnd.is_null() {
+            PostMessageW(hwnd, CURSOR_CHANGED, 0, 0);
+        }
+    }
+}
+
+unsafe fn watch_cursor(hwnd: HWND) {
+    HIDER.set(hwnd);
+    WATCHES.set([EVENT_OBJECT_SHOW, EVENT_OBJECT_NAMECHANGE].map(|event| {
+        SetWinEventHook(event, event, ptr::null_mut(), Some(cursor_changed), 0, 0, WINEVENT_OUTOFCONTEXT)
+    }));
+}
+
+unsafe fn stop_watching() {
+    HIDER.set(ptr::null_mut());
+    for hook in WATCHES.replace([ptr::null_mut(); 2]) {
+        if !hook.is_null() {
+            UnhookWinEvent(hook);
+        }
+    }
+}
 
 // Like the registered window class, this transparent cursor lives for the
 // lifetime of the process. It also covers Windows resetting it on hit-testing.
@@ -95,9 +132,6 @@ unsafe fn cover(hwnd: HWND, (x, y): (i32, i32)) -> bool {
         SetCapture(hwnd);
     }
     SetCursor(blank_cursor());
-    // Ask Windows to refresh the hit target without warping the pointer.
-    // This tagged zero-delta event produces no remote motion in either hook.
-    super::inject_mouse_rel(0, 0);
     true
 }
 
@@ -105,6 +139,7 @@ unsafe fn restore(hwnd: HWND) {
     let count = SetWindowLongW(hwnd, HIDE_COUNT, 0);
     if count > 0 {
         KillTimer(hwnd, WATCH_POINTER);
+        stop_watching();
         if GetCapture() == hwnd {
             ReleaseCapture();
         }
@@ -140,6 +175,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             SetWindowLongW(hwnd, EXIT_X, exit.0);
             SetWindowLongW(hwnd, EXIT_Y, exit.1);
             if !hidden {
+                watch_cursor(hwnd);
                 let mut count = 1;
                 while ShowCursor(0) >= 0 && count < 10 {
                     count += 1;
@@ -164,7 +200,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             SetCursor(blank_cursor());
             return (msg == WM_SETCURSOR) as LRESULT;
         }
-        WM_TIMER if hidden && wp == WATCH_POINTER => {
+        WM_TIMER | CURSOR_CHANGED if hidden && (msg == CURSOR_CHANGED || wp == WATCH_POINTER) => {
             // SendInput can be submitted before Windows applies the final move.
             // Follow that one pixel, but give a local client mouse control at once.
             let pos = get_cursor_pos();
@@ -176,10 +212,12 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
             // A taskbar or another topmost window can reclaim the cursor without
             // moving it. Check the actual cursor and hit target, even at rest.
-            if (moved || !pointer_hidden() || WindowFromPoint(POINT { x: pos.0, y: pos.1 }) != hwnd)
-                && !cover(hwnd, pos)
-            {
-                restore(hwnd);
+            if moved || WindowFromPoint(POINT { x: pos.0, y: pos.1 }) != hwnd {
+                if !cover(hwnd, pos) {
+                    restore(hwnd);
+                }
+            } else if !pointer_hidden() {
+                SetCursor(blank_cursor());
             }
             return 0;
         }
