@@ -87,6 +87,9 @@ pub struct AppConfig {
     pub auto_reconnect: bool,
     pub reconnect_interval_ms: u64,
     pub clipboard_sync: bool,
+    /// Server policy. Keep the connection and language sync, suppress other sharing.
+    #[serde(default)]
+    pub language_only: bool,
     pub edge_deadzone_px: i32,
     pub edge_switch_delay_ms: u64,
     pub language_sync_mode: LanguageSyncMode,
@@ -138,7 +141,8 @@ impl Default for AppConfig {
             auto_reconnect: true,
             reconnect_interval_ms: 2000,
             clipboard_sync: true,
-            edge_deadzone_px: 12,
+            language_only: false,
+            edge_deadzone_px: 1,
             edge_switch_delay_ms: 0,
             language_sync_mode: LanguageSyncMode::Bidirectional,
             detect_alt_shift_chord: true,
@@ -158,6 +162,10 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    pub fn share_clipboard(&self) -> bool {
+        self.clipboard_sync && !self.language_only
+    }
+
     /// System-wide shared config path used by the Pre-Login Windows Service (`%PROGRAMDATA%\DeskflowRS\config.json`).
     pub fn shared_path() -> PathBuf {
         if let Ok(pd) = std::env::var("PROGRAMDATA") {
@@ -211,5 +219,28 @@ impl AppConfig {
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         fs::write(path, json)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn language_only_preserves_settings_and_defaults_off_for_old_configs() {
+        let mut json = serde_json::to_value(AppConfig::default()).unwrap();
+        json.as_object_mut().unwrap().remove("language_only");
+        let mut config: AppConfig = serde_json::from_value(json).unwrap();
+        assert!(!config.language_only);
+        assert!(config.share_clipboard());
+        config.language_only = true;
+        assert!(!config.share_clipboard());
+        assert_eq!(config.language_sync_mode, LanguageSyncMode::Bidirectional);
+        let mut saved: AppConfig = serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+        assert!(saved.language_only);
+        saved.language_only = false;
+        assert!(saved.share_clipboard());
+        saved.clipboard_sync = false;
+        assert!(!saved.share_clipboard());
     }
 }

@@ -180,13 +180,13 @@ impl ScreenLayout {
 
     /// Maps a normalized crossing coordinate `(norm_x, norm_y)` cleanly onto the entry edge.
     pub fn entry_coords(exit_edge: Edge, norm_x: f32, norm_y: f32) -> (f32, f32) {
-        let x = norm_x.clamp(0.02, 0.98);
-        let y = norm_y.clamp(0.02, 0.98);
+        let x = norm_x.clamp(0.0, 1.0);
+        let y = norm_y.clamp(0.0, 1.0);
         match exit_edge {
-            Edge::Right => (0.015, y),
-            Edge::Left => (0.985, y),
-            Edge::Bottom => (x, 0.015),
-            Edge::Top => (x, 0.985),
+            Edge::Right => (0.0, y),
+            Edge::Left => (1.0, y),
+            Edge::Bottom => (x, 0.0),
+            Edge::Top => (x, 1.0),
         }
     }
 }

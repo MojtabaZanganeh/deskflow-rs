@@ -18,7 +18,7 @@ use crate::language::{
     get_installed_languages, layout_short_code, next_language_id, LanguageGuard,
 };
 use crate::win_input::{
-    input_desktop_name, release_all_keys, restore_cursor_to_center, start_hooks,
+    input_desktop_name, start_hooks,
     virtual_screen_bounds, HookHandle, HookMode, InjectAction, InputInjector, RawInputEvent,
 };
 
@@ -33,10 +33,6 @@ pub fn run_client(
     // Passive hook on client NEVER blocks local keys — it watches Alt+Shift chords
     // so pressing Alt+Shift physically on the client updates the server too!
     let mut hooks = start_hooks(HookMode::ClientPassive, raw_tx.clone(), capturing);
-    // Always ensure the client cursor starts visible after reboot or launch
-    // (including enabling MouseKeys when no physical mouse is attached, like official Deskflow)
-    crate::win_input::ensure_client_cursor_visible();
-    restore_cursor_to_center();
 
     let mut attempt = 0u32;
 
@@ -95,8 +91,7 @@ pub fn run_client(
             &mut hooks,
         );
 
-        release_all_keys();
-        restore_cursor_to_center();
+        hooks.set_cursor_hidden(false);
         if let Ok(mut s) = state.lock() {
             s.peers.clear();
             if !stop_flag.load(Ordering::SeqCst) && config.auto_reconnect {
@@ -172,16 +167,17 @@ fn run_client_session(
         Err(_) => return false,
     };
 
-    let (server_name, srv_w, srv_h, srv_langs, srv_active) = match ack {
+    let (server_name, srv_w, srv_h, srv_langs, srv_active, language_only) = match ack {
         Message::HelloAck {
             accepted: true,
+            language_only,
             server_name,
             width,
             height,
             installed_langs,
             active_lang,
             ..
-        } => (server_name, width, height, installed_langs, active_lang),
+        } => (server_name, width, height, installed_langs, active_lang, language_only),
         Message::HelloAck { reason, .. } => {
             if let Ok(mut s) = state.lock() {
                 s.run_state = RunState::Error;
@@ -193,6 +189,7 @@ fn run_client_session(
         _ => return false,
     };
 
+    config.language_only = language_only;
     let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
     let writer = match stream.try_clone() {
         Ok(w) => Arc::new(Mutex::new(w)),
@@ -279,6 +276,7 @@ fn run_client_session(
     let mut last_clip_seq = clipboard::sequence_number();
     let mut last_clip_hash: u64 = 0;
     let mut clip_msg_seq: u64 = 1;
+    let mut clip_session = Arc::new(());
     let mut clip_file_rx = clipboard::FileReceiver::new();
     let (mut injector, initial_attach) = InputInjector::new();
     // Only record current_desktop if attach truly succeeded; otherwise keep empty so we retry at boot!
@@ -288,7 +286,7 @@ fn run_client_session(
         String::new()
     };
     let mut last_attach_warn_desk = String::new();
-    if initial_attach.attached {
+    if initial_attach.attached && !config.language_only {
         // Ensure cursor is visible on the REAL active input desktop as soon as the session starts
         injector.send(InjectAction::EnsureClientCursor);
         injector.send(InjectAction::RestoreCursorCenter);
@@ -423,6 +421,10 @@ fn run_client_session(
                 Message::KeepAlive { ts_ms } => {
                     send_msg(&Message::KeepAliveAck { ts_ms });
                 }
+                Message::ScreenEnter { .. } if config.language_only => continue,
+                Message::MouseMoveAbs { .. } | Message::MouseMoveRel { .. }
+                | Message::MouseButton { .. } | Message::MouseWheel { .. }
+                | Message::KeyEvent { .. } if !is_entered || config.language_only => continue,
                 Message::ScreenEnter {
                     norm_x,
                     norm_y,
@@ -430,6 +432,7 @@ fn run_client_session(
                 } => {
                     pending_abs = None;
                     is_entered = true;
+                    hooks.set_cursor_hidden(false);
                     injector.send(InjectAction::EnsureClientCursor);
                     if let Some(res) = injector.send(InjectAction::MouseAbs { norm_x, norm_y }) {
                         if res.attached && !res.desktop_name.is_empty() {
@@ -465,7 +468,8 @@ fn run_client_session(
                     // Only hide the client cursor when returning control after a real ScreenEnter
                     if is_entered {
                         is_entered = false;
-                        injector.send(InjectAction::HideCursorCorner);
+                        injector.flush();
+                        hooks.set_cursor_hidden(true);
                     }
                     if let Ok(mut s) = state.lock() {
                         s.active_screen = server_name.clone();
@@ -620,7 +624,30 @@ fn run_client_session(
                         }
                     }
                 }
-                Message::SetLanguageSyncMode { mode } => {
+                Message::SetLanguageSyncMode { mode, language_only } => {
+                    if config.language_only != language_only {
+                        config.language_only = language_only;
+                        clip_session = Arc::new(());
+                        clip_file_rx = clipboard::FileReceiver::new();
+                        last_clip_seq = clipboard::sequence_number();
+                        last_clip_hash = 0;
+                        if language_only {
+                            pending_abs = None;
+                            if is_entered {
+                                is_entered = false;
+                                injector.send(InjectAction::ReleaseAllKeys);
+                                injector.flush();
+                            }
+                            hooks.set_cursor_hidden(false);
+                        }
+                        if let Ok(mut s) = state.lock() {
+                            s.push_log(LogLevel::Info, if language_only {
+                                "Server enabled language sync only."
+                            } else {
+                                "Server resumed input sharing."
+                            });
+                        }
+                    }
                     if config.language_sync_mode != mode {
                         config.language_sync_mode = mode;
                         pending_alt_shift_at = None;
@@ -632,7 +659,7 @@ fn run_client_session(
                         }
                     }
                 }
-                Message::ClipboardText { text, .. } if config.clipboard_sync => {
+                Message::ClipboardText { text, .. } if config.share_clipboard() => {
                     let h = clipboard::content_hash(text.as_bytes());
                     if h != last_clip_hash && clipboard::write_text(&text) {
                         last_clip_hash = h;
@@ -642,7 +669,7 @@ fn run_client_session(
                         }
                     }
                 }
-                Message::ClipboardImage { dib, .. } if config.clipboard_sync => {
+                Message::ClipboardImage { dib, .. } if config.share_clipboard() => {
                     let h = clipboard::content_hash(&dib);
                     if h != last_clip_hash && clipboard::write_image_dib(&dib) {
                         last_clip_hash = h;
@@ -662,17 +689,17 @@ fn run_client_session(
                     file_index,
                     name,
                     ..
-                } if config.clipboard_sync => {
+                } if config.share_clipboard() => {
                     clip_file_rx.on_begin(transfer_id, file_index, &name);
                 }
                 Message::ClipboardFileChunk {
                     transfer_id,
                     file_index,
                     data,
-                } if config.clipboard_sync => {
+                } if config.share_clipboard() => {
                     clip_file_rx.on_chunk(transfer_id, file_index, &data);
                 }
-                Message::ClipboardFileEnd { transfer_id, .. } if config.clipboard_sync => {
+                Message::ClipboardFileEnd { transfer_id, .. } if config.share_clipboard() => {
                     if let Some(paths) = clip_file_rx.on_end(transfer_id) {
                         last_clip_hash = clipboard::files_hash(&paths);
                         last_clip_seq = clipboard::sequence_number();
@@ -780,7 +807,7 @@ fn run_client_session(
         }
 
         // 5. Poll client clipboard changes (text, screenshots/images CF_DIB, and video/files CF_HDROP)
-        if config.clipboard_sync && last_clip_poll.elapsed() >= Duration::from_millis(300) {
+        if config.share_clipboard() && last_clip_poll.elapsed() >= Duration::from_millis(300) {
             last_clip_poll = Instant::now();
             let seq = clipboard::sequence_number();
             if seq != last_clip_seq {
@@ -812,9 +839,12 @@ fn run_client_session(
                                 };
                                 clip_msg_seq += 1;
                                 let w = Arc::clone(&writer);
+                                let session = Arc::downgrade(&clip_session);
                                 thread::spawn(move || {
                                     if let Ok(mut guard) = w.lock() {
-                                        let _ = write_message(&mut *guard, &msg);
+                                        if session.upgrade().is_some() {
+                                            let _ = write_message(&mut *guard, &msg);
+                                        }
                                     }
                                 });
                                 if let Ok(mut s) = state.lock() {
@@ -838,9 +868,10 @@ fn run_client_session(
                                 let transfer_id = now_ms.wrapping_shl(16) ^ clip_msg_seq;
                                 clip_msg_seq += 1;
                                 let w = Arc::clone(&writer);
+                                let session = Arc::downgrade(&clip_session);
                                 clipboard::stream_files_async(paths, transfer_id, move |msg| {
                                     if let Ok(mut guard) = w.lock() {
-                                        write_message(&mut *guard, msg).is_ok()
+                                        session.upgrade().is_some() && write_message(&mut *guard, msg).is_ok()
                                     } else {
                                         false
                                     }
@@ -884,13 +915,15 @@ fn run_client_session(
                     *hooks = start_hooks(HookMode::ClientPassive, raw_tx.clone(), cap_dummy);
                     // Make the pointer immediately visible on boot attach, after login (Winlogon -> Default),
                     // or when UAC Secure Desktop appears while controlling the client.
-                    injector.send(InjectAction::EnsureClientCursor);
+                    if !config.language_only {
+                        injector.send(InjectAction::EnsureClientCursor);
+                    }
                     let became_visible_after_boot = prev_desk.is_empty();
                     let logged_in_to_default = prev_desk.eq_ignore_ascii_case("Winlogon")
                         && current_desktop.eq_ignore_ascii_case("Default");
                     let entered_uac =
                         current_desktop.eq_ignore_ascii_case("Winlogon") && is_entered;
-                    if became_visible_after_boot || logged_in_to_default || entered_uac {
+                    if !config.language_only && (became_visible_after_boot || logged_in_to_default || entered_uac) {
                         injector.send(InjectAction::RestoreCursorCenter);
                     }
                     if let Ok(mut s) = state.lock() {
@@ -932,6 +965,11 @@ fn run_client_session(
         }
     }
 
+    if is_entered {
+        injector.send(InjectAction::ReleaseAllKeys);
+    }
+    injector.stop_worker();
+    hooks.set_cursor_hidden(false);
     net_alive.store(false, Ordering::SeqCst);
     if let Some(s) = shutdown_sock {
         let _ = s.shutdown(Shutdown::Both);

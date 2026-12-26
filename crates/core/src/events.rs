@@ -184,6 +184,7 @@ pub enum EngineCommand {
     ReturnToServer,
     TogglePause,
     SetMouseSpeed(f32),
+    SetLanguageOnly(bool),
     UpdateLanguageConfig {
         mode: LanguageSyncMode,
         detect_alt_shift_chord: bool,

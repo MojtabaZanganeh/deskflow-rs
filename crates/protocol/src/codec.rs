@@ -360,6 +360,15 @@ mod tests {
     use std::io::Cursor;
 
     #[test]
+    fn older_servers_default_to_normal_sharing() {
+        let json = r#"{"SetLanguageSyncMode":{"mode":"Bidirectional"}}"#;
+        assert_eq!(serde_json::from_str::<Message>(json).unwrap(), Message::SetLanguageSyncMode {
+            mode: crate::LanguageSyncMode::Bidirectional,
+            language_only: false,
+        });
+    }
+
+    #[test]
     fn roundtrip_binary_and_json_messages() {
         let samples = vec![
             Message::Hello {
@@ -370,6 +379,21 @@ mod tests {
                 installed_langs: vec![0x0409, 0x0429],
                 active_lang: 0x0409,
             },
+            Message::SetLanguageSyncMode {
+                mode: crate::LanguageSyncMode::Bidirectional,
+                language_only: true,
+            },
+            Message::HelloAck {
+                accepted: true,
+                language_only: true,
+                server_name: "SERVER".into(),
+                width: 1920,
+                height: 1080,
+                installed_langs: vec![],
+                active_lang: 0,
+                reason: String::new(),
+            },
+            Message::ScreenEnter { norm_x: 0.0, norm_y: 1.0, active_lang: 0 },
             Message::MouseMoveRel { dx: -42, dy: 128 },
             Message::MouseButton {
                 button: MouseBtn::Left,

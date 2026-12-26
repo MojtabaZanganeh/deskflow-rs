@@ -13,7 +13,8 @@
 
 - **Bidirectional `Alt + Shift` Language Sync:** Press `Alt + Shift` on either **Server** or **Client** to switch **both** Windows PCs to the exact same language without ping-pong loops or double-toggles.
 - **Native Windows Hooks + Raw Input:** Pure Rust `WH_KEYBOARD_LL` / `WH_MOUSE_LL` + hardware `WM_INPUT` (Raw Input) mouse deltas for unclamped smooth movement, plus `SendInput` injection on the client.
-- **True Invisible Inactive Cursor:** Moving the mouse from Server to Client completely hides the Server cursor off-screen; returning from Client to Server hides the Client cursor off-screen.
+- **Screen edges:** The pointer enters at the first pixel of the adjoining screen. The inactive pointer is hidden at the center of its primary monitor.
+- **Language only:** On the server, turn off **Share mouse & keyboard** to stop sharing the mouse, keyboard and clipboard while keeping the configured language sync. Turn it back on to resume. Update both PCs for the full behavior.
 - **Client Mouse Speed Slider:** Live sensitivity slider (`0.25x` – `3.00x`) in **Settings**.
 - **Startup & System Tray:** Optional launch at Windows login (`HKCU\...\Run` with `--minimized`), auto-start Server/Client on launch, close-to-tray, single-instance guard, and custom brand icon.
 - **Windows Installer (`DeskflowRS-Setup-x64.exe`):** Installs both `deskflow-rs.exe` and `deskflow-rs-service.exe` to `Program Files\DeskflowRS`, registers the **Pre-Login Windows Service (`DeskflowRSService`)** so input sharing and `Alt+Shift` language sync work **before login, on the Lock Screen (`Win+L`), across UAC prompts, and inside elevated Admin windows**, and opens TCP port `24810` in Windows Firewall automatically.

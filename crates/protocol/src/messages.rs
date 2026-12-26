@@ -62,6 +62,8 @@ pub enum Message {
     /// Sent by server in response to `Hello`.
     HelloAck {
         accepted: bool,
+        #[serde(default)]
+        language_only: bool,
         server_name: String,
         width: i32,
         height: i32,
@@ -157,7 +159,11 @@ pub enum Message {
 
     /// Synchronizes the active `LanguageSyncMode` from Server to connected Clients so
     /// changing the direction mode on the Server immediately enforces it on both PCs.
-    SetLanguageSyncMode { mode: LanguageSyncMode },
+    SetLanguageSyncMode {
+        mode: LanguageSyncMode,
+        #[serde(default)]
+        language_only: bool,
+    },
 
     /// Fatal or informational protocol error sent before disconnecting.
     Error { message: String },

@@ -269,6 +269,18 @@ impl DeskflowApp {
         self.save_toast = Some((msg, ctx.input(|i| i.time) + 2.8));
     }
 
+    fn set_input_sharing(&mut self, enabled: bool, ctx: &egui::Context) {
+        self.config.language_only = !enabled;
+        if let Err(err) = self.config.save_to(&self.active_config_path()) {
+            self.config.language_only = enabled;
+            self.save_toast = Some((format!("Save failed: {err}"), ctx.input(|i| i.time) + 3.0));
+            return;
+        }
+        if !self.service_running() {
+            self.engine.send_command(EngineCommand::SetLanguageOnly(!enabled));
+        }
+    }
+
     fn toggle_engine(&mut self, ctx: &egui::Context, snap: &EngineSnapshot) {
         self.restarting_until = None;
         let now = ctx.input(|i| i.time);
@@ -325,7 +337,7 @@ impl DeskflowApp {
 
     fn compact_size_for_role(role: AppRole) -> Vec2 {
         match role {
-            AppRole::Server => Vec2::new(476.0, 545.0),
+            AppRole::Server => Vec2::new(476.0, 579.0),
             AppRole::Client => Vec2::new(476.0, 480.0),
         }
     }
@@ -798,6 +810,21 @@ impl DeskflowApp {
                             }
 
                             ui.add_space(10.0);
+
+                            if self.config.role == AppRole::Server {
+                                ui.horizontal(|ui| {
+                                    let mut enabled = !self.config.language_only;
+                                    if toggle_switch(ui, &mut enabled).changed() {
+                                        self.set_input_sharing(enabled, ctx);
+                                    }
+                                    ui.label(RichText::new("Share mouse & keyboard")
+                                        .size(12.0).color(Palette::TEXT_PRIMARY));
+                                    if !enabled {
+                                        compact_badge(ui, "Language only", Palette::AMBER);
+                                    }
+                                });
+                                ui.add_space(8.0);
+                            }
 
                             // Live peers / RTT / active language summary strip
                             ui.horizontal(|ui| {
@@ -1890,12 +1917,25 @@ impl DeskflowApp {
                 "Automatically retry connecting to the Server if the LAN drops.",
                 &mut self.config.auto_reconnect,
             );
-            setting_toggle_row(
-                ui,
-                "Share clipboard (text, images & videos/files)",
-                "Bidirectionally sync copied text, screenshots/images, and copied video/image files.",
-                &mut self.config.clipboard_sync,
-            );
+            if self.config.role == AppRole::Server {
+                let mut enabled = !self.config.language_only;
+                if setting_toggle_row_changed(
+                    ui,
+                    "Share mouse & keyboard",
+                    "Turn off for language sync only. Clipboard sharing also pauses until you turn this back on.",
+                    &mut enabled,
+                ) {
+                    self.set_input_sharing(enabled, ctx);
+                }
+            }
+            ui.add_enabled_ui(self.config.role != AppRole::Server || !self.config.language_only, |ui| {
+                setting_toggle_row(
+                    ui,
+                    "Share clipboard (text, images & videos/files)",
+                    "Sync copied text, screenshots, images and files between computers.",
+                    &mut self.config.clipboard_sync,
+                );
+            });
 
             ui.add_space(10.0);
             ui.vertical(|ui| {
@@ -1937,13 +1977,13 @@ impl DeskflowApp {
                         .color(Palette::TEXT_PRIMARY),
                 );
                 ui.label(
-                    RichText::new("When moving the mouse back from the client, places it this many pixels inside the server screen so it won't bounce right back.")
+                    RichText::new("Minimum return distance inside the server screen. Set to 1 px for Deskflow's standard edge behavior.")
                         .size(11.5)
                         .color(Palette::TEXT_SECONDARY),
                 );
                 ui.add_space(5.0);
                 let mut edge_f = self.config.edge_deadzone_px as f32;
-                if styled_slider(ui, &mut edge_f, 4.0, 80.0, 2.0, |v| {
+                if styled_slider(ui, &mut edge_f, 1.0, 80.0, 1.0, |v| {
                     format!("{} px", v.round() as i32)
                 })
                 .changed()

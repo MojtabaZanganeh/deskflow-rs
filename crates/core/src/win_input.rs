@@ -6,6 +6,9 @@ use std::time::{Duration, Instant};
 
 use deskflow_rs_protocol::MouseBtn;
 
+#[cfg(windows)]
+mod cursor;
+
 /// Virtual desktop bounds in physical pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScreenBounds {
@@ -38,9 +41,9 @@ pub enum HookMode {
 /// Raw events emitted from the low-level Windows hooks to the engine loop.
 #[derive(Debug, Clone)]
 pub enum RawInputEvent {
-    MouseMove {
-        x: i32,
-        y: i32,
+    // Keep queued local positions distinct from raw deltas across a handoff.
+    MousePosition { x: i32, y: i32 },
+    MouseDelta {
         dx: i32,
         dy: i32,
     },
@@ -71,6 +74,8 @@ pub enum RawInputEvent {
 /// Handle controlling the background Windows hook thread.
 pub struct HookHandle {
     thread_id: u32,
+    #[cfg(windows)]
+    cursor_window: isize,
     join: Option<thread::JoinHandle<()>>,
     pub capturing: Arc<AtomicBool>,
 }
@@ -78,6 +83,15 @@ pub struct HookHandle {
 impl HookHandle {
     pub fn set_capturing(&self, active: bool) {
         self.capturing.store(active, Ordering::SeqCst);
+        sync_capture_flag(active);
+        self.set_cursor_hidden(active);
+    }
+
+    pub fn set_cursor_hidden(&self, hidden: bool) -> bool {
+        #[cfg(windows)]
+        return cursor::set_hidden(self.cursor_window, hidden);
+        #[cfg(not(windows))]
+        { let _ = hidden; true }
     }
 
     pub fn is_capturing(&self) -> bool {
@@ -85,6 +99,9 @@ impl HookHandle {
     }
 
     pub fn stop(&mut self) {
+        if self.join.is_none() {
+            return;
+        }
         stop_hook_thread(self.thread_id);
         if let Some(j) = self.join.take() {
             let _ = j.join();
@@ -129,10 +146,13 @@ pub enum InjectAction {
         x: i32,
         y: i32,
     },
-    HideCursorCorner,
     RestoreCursorCenter,
     EnsureClientCursor,
-    Stop,
+}
+
+enum InjectorMessage {
+    Action(InjectAction),
+    Flush(Sender<()>),
 }
 
 /// Result returned whenever `InputInjector` spawns a thread to attach to the active input desktop.
@@ -150,7 +170,7 @@ pub struct DesktopAttachResult {
 /// calls guarantees `SetThreadDesktop(OpenInputDesktop(...))` succeeds reliably when Windows
 /// switches to the UAC Secure Desktop (just like original Deskflow's `MSWindowsDesks`).
 pub struct InputInjector {
-    tx: Option<Sender<InjectAction>>,
+    tx: Option<Sender<InjectorMessage>>,
     join: Option<thread::JoinHandle<()>>,
     send_failed: Arc<AtomicBool>,
     failed_action: Arc<Mutex<Option<InjectAction>>>,
@@ -182,8 +202,8 @@ impl InputInjector {
     fn spawn_worker(
         send_failed: Arc<AtomicBool>,
         failed_action: Arc<Mutex<Option<InjectAction>>>,
-    ) -> (Sender<InjectAction>, thread::JoinHandle<()>, DesktopAttachResult) {
-        let (tx, rx) = mpsc::channel::<InjectAction>();
+    ) -> (Sender<InjectorMessage>, thread::JoinHandle<()>, DesktopAttachResult) {
+        let (tx, rx) = mpsc::channel::<InjectorMessage>();
         let (ready_tx, ready_rx) = mpsc::channel::<DesktopAttachResult>();
 
         let join = thread::Builder::new()
@@ -194,10 +214,14 @@ impl InputInjector {
                 let (hdesk, attach) = platform::attach_current_thread_keep_handle();
                 let _ = ready_tx.send(attach);
 
-                while let Ok(action) = rx.recv() {
-                    if matches!(action, InjectAction::Stop) {
-                        break;
-                    }
+                while let Ok(message) = rx.recv() {
+                    let action = match message {
+                        InjectorMessage::Action(action) => action,
+                        InjectorMessage::Flush(done) => {
+                            let _ = done.send(());
+                            continue;
+                        }
+                    };
                     if !platform::exec_inject_action(action) {
                         if let Ok(mut slot) = failed_action.lock() {
                             *slot = Some(action);
@@ -249,21 +273,29 @@ impl InputInjector {
             let res = self.reattach();
             if res.attached && !res.desktop_name.is_empty() && res.desktop_name != prev_desk {
                 if let (Some(prev), Some(tx)) = (retry_action, &self.tx) {
-                    let _ = tx.send(prev);
+                    let _ = tx.send(InjectorMessage::Action(prev));
                 }
             }
             reattach_res = Some(res);
         }
         if let Some(tx) = &self.tx {
-            let _ = tx.send(action);
+            let _ = tx.send(InjectorMessage::Action(action));
         }
         reattach_res
     }
 
-    pub fn stop_worker(&mut self) {
-        if let Some(tx) = self.tx.take() {
-            let _ = tx.send(InjectAction::Stop);
+    /// Finish queued moves and button releases before parking the local cursor.
+    pub fn flush(&self) {
+        if let Some(tx) = &self.tx {
+            let (done, wait) = mpsc::channel();
+            if tx.send(InjectorMessage::Flush(done)).is_ok() {
+                let _ = wait.recv_timeout(Duration::from_millis(250));
+            }
         }
+    }
+
+    pub fn stop_worker(&mut self) {
+        self.tx.take();
         if let Some(j) = self.join.take() {
             let _ = j.join();
         }
@@ -279,7 +311,7 @@ impl Drop for InputInjector {
 #[cfg(windows)]
 mod platform {
     use std::ptr;
-    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::mpsc::Sender;
     use std::sync::{Arc, Mutex};
     use std::thread;
@@ -327,6 +359,7 @@ mod platform {
         ctrl_down: bool,
         alt_down: bool,
         pressed_keys: Vec<(u16, u16, bool)>,
+        pressed_buttons: Vec<MouseBtn>,
     }
 
     static HOOK_STATE: Mutex<HookGlobals> = Mutex::new(HookGlobals {
@@ -336,6 +369,7 @@ mod platform {
         ctrl_down: false,
         alt_down: false,
         pressed_keys: Vec::new(),
+        pressed_buttons: Vec::new(),
     });
 
     static CAPTURING: AtomicBool = AtomicBool::new(false);
@@ -343,8 +377,6 @@ mod platform {
     static SHIFT_R_DOWN: AtomicBool = AtomicBool::new(false);
     static CTRL_DOWN: AtomicBool = AtomicBool::new(false);
     static ALT_DOWN: AtomicBool = AtomicBool::new(false);
-    static PARK_X: AtomicI32 = AtomicI32::new(500);
-    static PARK_Y: AtomicI32 = AtomicI32::new(500);
     static HOOK_ACTIVE_COUNT: AtomicU32 = AtomicU32::new(0);
     static LAST_RAW_WHEEL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -458,8 +490,6 @@ mod platform {
     }
 
     pub fn set_cursor_pos(x: i32, y: i32) {
-        PARK_X.store(x, Ordering::SeqCst);
-        PARK_Y.store(y, Ordering::SeqCst);
         unsafe {
             SetCursorPos(x, y);
         }
@@ -630,10 +660,6 @@ mod platform {
                 set_cursor_pos(x, y);
                 true
             }
-            InjectAction::HideCursorCorner => {
-                hide_cursor_to_corner();
-                true
-            }
             InjectAction::RestoreCursorCenter => {
                 restore_cursor_to_center();
                 true
@@ -642,25 +668,7 @@ mod platform {
                 ensure_client_cursor_visible();
                 true
             }
-            InjectAction::Stop => true,
         }
-    }
-
-    pub fn set_park_point(x: i32, y: i32) {
-        PARK_X.store(x, Ordering::SeqCst);
-        PARK_Y.store(y, Ordering::SeqCst);
-    }
-
-    /// Moves the cursor to the invisible right edge of the virtual desktop, safely above the
-    /// taskbar (`Show Desktop` corner button) so its graphic disappears from view without
-    /// triggering Windows Aero Peek or breaking Precision TouchPad wheel routing.
-    /// Never modifies global OS cursor resources, so even killing the process leaves Windows intact.
-    pub fn hide_cursor_to_corner() -> (i32, i32) {
-        let b = virtual_screen_bounds();
-        let hx = b.x + b.width - 1;
-        let hy = (b.y + b.height - 90).max(b.y + 40);
-        set_cursor_pos(hx, hy);
-        (hx, hy)
     }
 
     /// Ensures Windows renders the mouse cursor on a Client PC even when no physical mouse
@@ -754,9 +762,7 @@ mod platform {
                 if (mouse.usFlags & 1) == 0 && (mouse.lLastX != 0 || mouse.lLastY != 0) {
                     if let Ok(g) = HOOK_STATE.lock() {
                         if let Some(tx) = &g.tx {
-                            let _ = tx.send(RawInputEvent::MouseMove {
-                                x: 0,
-                                y: 0,
+                            let _ = tx.send(RawInputEvent::MouseDelta {
                                 dx: mouse.lLastX,
                                 dy: mouse.lLastY,
                             });
@@ -807,8 +813,7 @@ mod platform {
         CAPTURING.store(false, Ordering::SeqCst);
         HOOK_ACTIVE_COUNT.fetch_add(1, Ordering::SeqCst);
 
-        let (tid_tx, tid_rx) = std::sync::mpsc::channel::<u32>();
-        let capturing_clone = Arc::clone(&capturing);
+        let (tid_tx, tid_rx) = std::sync::mpsc::channel::<(u32, isize)>();
 
         let join = thread::Builder::new()
             .name("deskflow-rs-winhook".to_string())
@@ -818,7 +823,7 @@ mod platform {
                 attach_input_desktop();
 
                 let tid = GetCurrentThreadId();
-                let _ = tid_tx.send(tid);
+                let cursor_window = super::cursor::create(mode);
 
                 let hmod = GetModuleHandleW(ptr::null());
                 let kb_hook: HHOOK = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), hmod, 0);
@@ -829,7 +834,7 @@ mod platform {
                 };
 
                 // Hidden message-only window receiving unclamped Raw Input mouse deltas
-                // while the real cursor is parked invisibly in the bottom-right corner.
+                // while the pointer is hidden on the primary monitor.
                 let raw_hwnd = if mode == HookMode::Server {
                     let cls: Vec<u16> = "DeskflowRSRawInputClass"
                         .encode_utf16()
@@ -889,12 +894,15 @@ mod platform {
                     pt: POINT { x: 0, y: 0 },
                 };
 
+                let _ = tid_tx.send((tid, cursor_window as isize));
                 while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
-                    CAPTURING.store(capturing_clone.load(Ordering::SeqCst), Ordering::SeqCst);
                     TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
 
+                if !cursor_window.is_null() {
+                    DestroyWindow(cursor_window);
+                }
                 if !raw_hwnd.is_null() {
                     DestroyWindow(raw_hwnd);
                 }
@@ -912,9 +920,10 @@ mod platform {
             })
             .expect("failed to spawn Windows hook thread");
 
-        let thread_id = tid_rx.recv().unwrap_or(0);
+        let (thread_id, cursor_window) = tid_rx.recv().unwrap_or_default();
         HookHandle {
             thread_id,
+            cursor_window,
             join: Some(join),
             capturing,
         }
@@ -1062,20 +1071,10 @@ mod platform {
             let capturing = CAPTURING.load(Ordering::SeqCst);
 
             let event = match msg {
-                WM_MOUSEMOVE if !capturing => {
-                    let px = PARK_X.load(Ordering::SeqCst);
-                    let py = PARK_Y.load(Ordering::SeqCst);
-                    let dx = info.pt.x - px;
-                    let dy = info.pt.y - py;
-                    PARK_X.store(info.pt.x, Ordering::SeqCst);
-                    PARK_Y.store(info.pt.y, Ordering::SeqCst);
-                    Some(RawInputEvent::MouseMove {
-                        x: info.pt.x,
-                        y: info.pt.y,
-                        dx,
-                        dy,
-                    })
-                }
+                WM_MOUSEMOVE if !capturing => Some(RawInputEvent::MousePosition {
+                    x: info.pt.x,
+                    y: info.pt.y,
+                }),
                 WM_MOUSEMOVE => None,
                 WM_LBUTTONDOWN if capturing => Some(RawInputEvent::MouseButton {
                     button: MouseBtn::Left,
@@ -1225,7 +1224,16 @@ mod platform {
                 },
             },
         };
-        unsafe { SendInput(1, &input, std::mem::size_of::<INPUT>() as i32) > 0 }
+        let ok = unsafe { SendInput(1, &input, std::mem::size_of::<INPUT>() as i32) > 0 };
+        if ok {
+            if let Ok(mut state) = HOOK_STATE.lock() {
+                state.pressed_buttons.retain(|&b| b != button);
+                if pressed {
+                    state.pressed_buttons.push(button);
+                }
+            }
+        }
+        ok
     }
 
     pub fn inject_mouse_button(button: MouseBtn, pressed: bool) {
@@ -1342,11 +1350,14 @@ mod platform {
 
     /// Releases every synthetic key currently believed to be held down.
     pub fn release_all_keys() {
-        let keys = if let Ok(mut g) = HOOK_STATE.lock() {
-            std::mem::take(&mut g.pressed_keys)
+        let (keys, buttons) = if let Ok(mut g) = HOOK_STATE.lock() {
+            (std::mem::take(&mut g.pressed_keys), std::mem::take(&mut g.pressed_buttons))
         } else {
-            Vec::new()
+            return;
         };
+        for button in buttons {
+            inject_mouse_button(button, false);
+        }
 
         for (vk, scan, extended) in keys {
             let mut flags = KEYEVENTF_KEYUP;
@@ -1393,7 +1404,6 @@ mod platform {
         (0, 0)
     }
     pub fn set_cursor_pos(_x: i32, _y: i32) {}
-    pub fn set_park_point(_x: i32, _y: i32) {}
     pub fn input_desktop_name() -> String {
         String::new()
     }
@@ -1418,9 +1428,6 @@ mod platform {
         (false, false)
     }
     pub fn release_server_stuck_mods() {}
-    pub fn hide_cursor_to_corner() -> (i32, i32) {
-        (0, 0)
-    }
     pub fn ensure_client_cursor_visible() {}
     pub fn restore_cursor_to_center() {}
     pub fn start_hooks(
@@ -1447,8 +1454,8 @@ mod platform {
 pub use platform::{
     attach_current_thread_keep_handle, attach_input_desktop, close_desktop_handle,
     ensure_client_cursor_visible, ensure_dpi_aware, get_cursor_pos, held_shift_keys,
-    hide_cursor_to_corner, inject_key, inject_mouse_abs, inject_mouse_button, inject_mouse_rel,
+    inject_key, inject_mouse_abs, inject_mouse_button, inject_mouse_rel,
     inject_mouse_wheel, input_desktop_name, primary_screen_bounds, release_all_keys,
-    release_server_stuck_mods, restore_cursor_to_center, set_cursor_pos, set_park_point,
+    release_server_stuck_mods, restore_cursor_to_center, set_cursor_pos,
     start_hooks, stop_hook_thread, sync_capture_flag, virtual_screen_bounds,
 };

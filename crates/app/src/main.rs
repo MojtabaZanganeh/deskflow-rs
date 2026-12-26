@@ -18,8 +18,6 @@ fn run_service_agent() {
     // CRITICAL: headless service agent has no eframe window, so explicitly enable DPI awareness
     // to match WH_MOUSE_LL physical coordinates (fixes 125%/150% mid-screen edge jumps & corner hide).
     deskflow_rs_core::win_input::ensure_dpi_aware();
-    deskflow_rs_core::win_input::restore_cursor_to_center();
-
     let cfg_path = AppConfig::shared_path();
     let status_path = AppConfig::shared_status_path();
     let status_tmp = status_path.with_extension("json.tmp");
@@ -103,6 +101,7 @@ fn run_service_agent() {
                 && new_cfg.server_addr == config.server_addr
                 && new_cfg.port == config.port
                 && new_cfg.screen_name == config.screen_name;
+            let sharing_changed = new_cfg.language_only != config.language_only;
             let only_speed_changed = core_same
                 && new_cfg.language_sync_mode == config.language_sync_mode
                 && (new_cfg.client_mouse_speed - config.client_mouse_speed).abs() > 0.001;
@@ -121,6 +120,9 @@ fn run_service_agent() {
 
             config = new_cfg;
             if desired_running {
+                if core_same && sharing_changed {
+                    engine.send_command(EngineCommand::SetLanguageOnly(config.language_only));
+                }
                 if only_speed_changed {
                     engine.send_command(EngineCommand::SetMouseSpeed(config.client_mouse_speed));
                 } else if only_layout_changed {
@@ -133,7 +135,7 @@ fn run_service_agent() {
                         sync_server_when_on_client: config.sync_server_when_on_client,
                         fallback_hotkey_pulse: config.fallback_hotkey_pulse,
                     });
-                } else {
+                } else if !core_same || !sharing_changed {
                     engine.stop();
                     engine.start(config.clone());
                 }
@@ -187,7 +189,7 @@ fn main() -> eframe::Result<()> {
     };
 
     let init_size = if config.role == deskflow_rs_protocol::AppRole::Server {
-        [476.0, 545.0]
+        [476.0, 579.0]
     } else {
         [476.0, 480.0]
     };

@@ -20,8 +20,8 @@ use crate::language::{
     get_installed_languages, layout_short_code, next_language_id, next_variant_hkl, LanguageGuard,
 };
 use crate::win_input::{
-    get_cursor_pos, held_shift_keys, input_desktop_name, set_park_point, start_hooks,
-    sync_capture_flag, virtual_screen_bounds, HookMode, InjectAction, InputInjector, RawInputEvent,
+    held_shift_keys, input_desktop_name, start_hooks,
+    virtual_screen_bounds, HookMode, InjectAction, InputInjector, RawInputEvent,
     ScreenBounds,
 };
 
@@ -66,25 +66,8 @@ fn refresh_server_bounds(
     true
 }
 
-fn edge_at(bounds: ScreenBounds, x: i32, y: i32) -> Option<Edge> {
-    // A queued event can still refer to the previous desktop after a resize.
-    let x = x - bounds.x;
-    let y = y - bounds.y;
-    if !(0..bounds.width).contains(&x) || !(0..bounds.height).contains(&y) {
-        return None;
-    }
-    if x >= bounds.width - 3 {
-        Some(Edge::Right)
-    } else if x <= 2 {
-        Some(Edge::Left)
-    } else if y >= bounds.height - 3 {
-        Some(Edge::Bottom)
-    } else if y <= 2 {
-        Some(Edge::Top)
-    } else {
-        None
-    }
-}
+mod pointer;
+use pointer::{edges_at, RemotePointer};
 
 enum ClientEvent {
     Connected {
@@ -109,12 +92,7 @@ enum ClientEvent {
 struct ActiveRemote {
     client_id: u64,
     client_name: String,
-    exit_edge: Edge,
-    norm_x: f32,
-    norm_y: f32,
-    width: i32,
-    height: i32,
-    entered_at: Instant,
+    pointer: RemotePointer,
 }
 
 fn now_ms() -> u64 {
@@ -193,7 +171,7 @@ pub fn run_server(
     let mut last_clip_hash: u64 = 0;
     let mut clip_msg_seq: u64 = 1;
     let mut clip_file_rx = clipboard::FileReceiver::new();
-    let mut edge_cooldown_until = Instant::now();
+    let mut clip_session = Arc::new(());
     let mut current_desktop = input_desktop_name();
     let mut last_desktop_poll = Instant::now();
     let mut pending_sent_count: u64 = 0;
@@ -229,6 +207,7 @@ pub fn run_server(
                     next_client_id += 1;
                     let tx = client_tx.clone();
                     let server_name = config.screen_name.clone();
+                    let language_only = config.language_only;
                     let srv_w = bounds.width;
                     let srv_h = bounds.height;
                     let stop_c = Arc::clone(&stop_flag);
@@ -242,6 +221,7 @@ pub fn run_server(
                                 server_name,
                                 srv_w,
                                 srv_h,
+                                language_only,
                                 tx,
                                 stop_c,
                             );
@@ -264,14 +244,46 @@ pub fn run_server(
                     layout.ensure_server(&config.screen_name, bounds.width, bounds.height);
                     log(&state, LogLevel::Info, "Screen layout updated.");
                 }
+                EngineCommand::SetLanguageOnly(enabled) => {
+                    if config.language_only == enabled {
+                        continue;
+                    }
+                    config.language_only = enabled;
+                    // Cancel pending file/image sends and ignore copies from the disabled period.
+                    clip_session = Arc::new(());
+                    clip_file_rx = clipboard::FileReceiver::new();
+                    last_clip_seq = clipboard::sequence_number();
+                    last_clip_hash = 0;
+                    if enabled {
+                        if let Some(remote) = active_remote.take() {
+                            hooks.set_capturing(false);
+                            srv_injector.send(InjectAction::ReleaseServerStuckMods);
+                            if let Some(c) = clients.get(&remote.client_id) {
+                                c.send(&Message::ReleaseAllKeys);
+                                c.send(&Message::ScreenLeave);
+                            }
+                            set_active_screen(&state, &config.screen_name, &clients, None);
+                        }
+                    }
+                    for c in clients.values() {
+                        c.send(&Message::SetLanguageSyncMode {
+                            mode: config.language_sync_mode,
+                            language_only: enabled,
+                        });
+                    }
+                    log(&state, LogLevel::Info, if enabled {
+                        "Language only enabled. Input and clipboard sharing stopped."
+                    } else {
+                        "Language only disabled. Sharing settings restored."
+                    });
+                }
                 EngineCommand::ReturnToServer => {
                     if let Some(remote) = active_remote.take() {
                         if let Some(c) = clients.get(&remote.client_id) {
                             c.send(&Message::ReleaseAllKeys);
                             c.send(&Message::ScreenLeave);
                         }
-                        capturing.store(false, Ordering::SeqCst);
-                        sync_capture_flag(false);
+                        hooks.set_capturing(false);
                         srv_injector.send(InjectAction::ReleaseServerStuckMods);
                         let cx = bounds.x + bounds.width / 2;
                         let cy = bounds.y + bounds.height / 2;
@@ -298,7 +310,7 @@ pub fn run_server(
                     pending_alt_shift_at = None;
                     // Propagate direction mode to all connected Clients immediately so changing it
                     // on the Server always enforces the exact same mode on both PCs!
-                    let mode_msg = Message::SetLanguageSyncMode { mode };
+                    let mode_msg = Message::SetLanguageSyncMode { mode, language_only: config.language_only };
                     for client in clients.values() {
                         let _ = client.send(&mode_msg);
                     }
@@ -317,8 +329,7 @@ pub fn run_server(
                                 c.send(&Message::ScreenLeave);
                             }
                         }
-                        capturing.store(false, Ordering::SeqCst);
-                        sync_capture_flag(false);
+                        hooks.set_capturing(false);
                     }
                     if let Ok(mut s) = state.lock() {
                         s.is_paused = paused;
@@ -397,8 +408,7 @@ pub fn run_server(
                         }
                         if active_remote.as_ref().is_some_and(|r| r.client_id == old_id) {
                             active_remote = None;
-                            capturing.store(false, Ordering::SeqCst);
-                            sync_capture_flag(false);
+                            hooks.set_capturing(false);
                             srv_injector.send(InjectAction::ReleaseServerStuckMods);
                         }
                     }
@@ -431,6 +441,7 @@ pub fn run_server(
                     if let Some(c) = clients.get(&id) {
                         let _ = c.send(&Message::SetLanguageSyncMode {
                             mode: config.language_sync_mode,
+                            language_only: config.language_only,
                         });
                     }
                     // Initial language alignment ONLY if Server->Client or Bidirectional
@@ -563,7 +574,7 @@ pub fn run_server(
                                 active_remote.as_ref().map(|r| r.client_id),
                             );
                         }
-                        Message::ClipboardText { text, .. } if config.clipboard_sync => {
+                        Message::ClipboardText { text, .. } if config.share_clipboard() => {
                             let h = clipboard::content_hash(text.as_bytes());
                             if h != last_clip_hash && clipboard::write_text(&text) {
                                 last_clip_hash = h;
@@ -587,7 +598,7 @@ pub fn run_server(
                                 }
                             }
                         }
-                        Message::ClipboardImage { dib, .. } if config.clipboard_sync => {
+                        Message::ClipboardImage { dib, .. } if config.share_clipboard() => {
                             let h = clipboard::content_hash(&dib);
                             if h != last_clip_hash && clipboard::write_image_dib(&dib) {
                                 last_clip_hash = h;
@@ -609,10 +620,13 @@ pub fn run_server(
                                     let seq_id = clip_msg_seq;
                                     clip_msg_seq += 1;
                                     let relay = Message::ClipboardImage { dib, seq: seq_id };
+                                    let session = Arc::downgrade(&clip_session);
                                     thread::spawn(move || {
                                         for w in writers {
                                             if let Ok(mut guard) = w.lock() {
-                                                let _ = write_message(&mut *guard, &relay);
+                                                if session.upgrade().is_some() {
+                                                    let _ = write_message(&mut *guard, &relay);
+                                                }
                                             }
                                         }
                                     });
@@ -625,7 +639,7 @@ pub fn run_server(
                             file_count,
                             name,
                             total_size,
-                        } if config.clipboard_sync => {
+                        } if config.share_clipboard() => {
                             clip_file_rx.on_begin(transfer_id, file_index, &name);
                             let relay = Message::ClipboardFileBegin {
                                 transfer_id,
@@ -644,7 +658,7 @@ pub fn run_server(
                             transfer_id,
                             file_index,
                             data,
-                        } if config.clipboard_sync => {
+                        } if config.share_clipboard() => {
                             clip_file_rx.on_chunk(transfer_id, file_index, &data);
                             let relay = Message::ClipboardFileChunk {
                                 transfer_id,
@@ -660,7 +674,7 @@ pub fn run_server(
                         Message::ClipboardFileEnd {
                             transfer_id,
                             file_count,
-                        } if config.clipboard_sync => {
+                        } if config.share_clipboard() => {
                             if let Some(paths) = clip_file_rx.on_end(transfer_id) {
                                 last_clip_hash = clipboard::files_hash(&paths);
                                 last_clip_seq = clipboard::sequence_number();
@@ -698,8 +712,7 @@ pub fn run_server(
                     }
                     if active_remote.as_ref().is_some_and(|r| r.client_id == id) {
                         active_remote = None;
-                        capturing.store(false, Ordering::SeqCst);
-                        sync_capture_flag(false);
+                        hooks.set_capturing(false);
                         set_active_screen(&state, &config.screen_name, &clients, None);
                     }
                     sync_peers_snapshot(
@@ -716,8 +729,6 @@ pub fn run_server(
         let mut batched_dy: i32 = 0;
         let flush_move = |active_remote: &mut Option<ActiveRemote>,
                               srv_injector: &mut InputInjector,
-                              capturing: &Arc<AtomicBool>,
-                              edge_cooldown_until: &mut Instant,
                               pending_sent_count: &mut u64,
                               dx: i32,
                               dy: i32| {
@@ -725,48 +736,18 @@ pub fn run_server(
                 return;
             }
             if let Some(remote) = active_remote.as_mut() {
-                if remote.entered_at.elapsed() < Duration::from_millis(65)
-                    && (dx.abs() > 350 || dy.abs() > 350)
-                {
-                    return;
-                }
-                let w = remote.width.max(1) as f32;
-                let h = remote.height.max(1) as f32;
-                let raw_nx = remote.norm_x + ((dx as f32 * mouse_speed) / w);
-                let raw_ny = remote.norm_y + ((dy as f32 * mouse_speed) / h);
-
-                let allow_return = remote.entered_at.elapsed() >= Duration::from_millis(80);
-                let returned = allow_return
-                    && match remote.exit_edge {
-                        Edge::Right => raw_nx < 0.0,
-                        Edge::Left => raw_nx > 1.0,
-                        Edge::Bottom => raw_ny < 0.0,
-                        Edge::Top => raw_ny > 1.0,
-                    };
-
-                if returned {
-                    let offset = config.edge_deadzone_px.clamp(2, 100);
-                    let return_x = match remote.exit_edge {
-                        Edge::Right => bounds.x + bounds.width - offset,
-                        Edge::Left => bounds.x + offset,
-                        _ => bounds.x + (raw_nx.clamp(0.02, 0.98) * bounds.width as f32) as i32,
-                    };
-                    let return_y = match remote.exit_edge {
-                        Edge::Bottom => bounds.y + bounds.height - offset,
-                        Edge::Top => bounds.y + offset,
-                        _ => bounds.y + (raw_ny.clamp(0.02, 0.98) * bounds.height as f32) as i32,
-                    };
+                if let Some((return_x, return_y)) = remote.pointer.advance(
+                    dx, dy, mouse_speed, bounds, config.edge_deadzone_px,
+                ) {
                     let cid = remote.client_id;
                     let cname = remote.client_name.clone();
                     *active_remote = None;
-                    capturing.store(false, Ordering::SeqCst);
-                    sync_capture_flag(false);
+                    hooks.set_capturing(false);
                     srv_injector.send(InjectAction::ReleaseServerStuckMods);
                     srv_injector.send(InjectAction::SetCursorPos {
                         x: return_x,
                         y: return_y,
                     });
-                    *edge_cooldown_until = Instant::now() + Duration::from_millis(120);
                     if let Some(c) = clients.get(&cid) {
                         c.send(&Message::ReleaseAllKeys);
                         c.send(&Message::ScreenLeave);
@@ -774,13 +755,9 @@ pub fn run_server(
                     set_active_screen(&state, &config.screen_name, &clients, None);
                     log(&state, LogLevel::Info, format!("Left client '{}' -> server.", cname));
                 } else {
-                    remote.norm_x = raw_nx.clamp(0.0, 1.0);
-                    remote.norm_y = raw_ny.clamp(0.0, 1.0);
+                    let (norm_x, norm_y) = remote.pointer.coords();
                     if let Some(c) = clients.get(&remote.client_id) {
-                        if c.send(&Message::MouseMoveAbs {
-                            norm_x: remote.norm_x,
-                            norm_y: remote.norm_y,
-                        }) {
+                        if c.send(&Message::MouseMoveAbs { norm_x, norm_y }) {
                             *pending_sent_count += 1;
                         }
                     }
@@ -798,8 +775,7 @@ pub fn run_server(
                             c.send(&Message::ReleaseAllKeys);
                             c.send(&Message::ScreenLeave);
                         }
-                        capturing.store(false, Ordering::SeqCst);
-                        sync_capture_flag(false);
+                        hooks.set_capturing(false);
                         srv_injector.send(InjectAction::ReleaseServerStuckMods);
                         srv_injector.send(InjectAction::SetCursorPos {
                             x: bounds.x + bounds.width / 2,
@@ -824,8 +800,7 @@ pub fn run_server(
                                 c.send(&Message::ScreenLeave);
                             }
                         }
-                        capturing.store(false, Ordering::SeqCst);
-                        sync_capture_flag(false);
+                        hooks.set_capturing(false);
                     }
                     if let Ok(mut s) = state.lock() {
                         s.is_paused = paused;
@@ -1015,16 +990,15 @@ pub fn run_server(
                         }
                     }
                 }
-                RawInputEvent::MouseMove { x, y, dx, dy } => {
-                    if paused {
-                        continue;
-                    }
+                RawInputEvent::MouseDelta { dx, dy } => {
                     if active_remote.is_some() {
-                        // Coalesce high-frequency hardware deltas into a single crisp frame
-                        batched_dx += dx;
-                        batched_dy += dy;
-                    } else if !clients.is_empty() && Instant::now() >= edge_cooldown_until {
-                        if let Some(edge) = edge_at(bounds, x, y) {
+                        batched_dx = batched_dx.saturating_add(dx);
+                        batched_dy = batched_dy.saturating_add(dy);
+                    }
+                }
+                RawInputEvent::MousePosition { x, y } => {
+                    if !paused && !config.language_only && active_remote.is_none() && !clients.is_empty() {
+                        for edge in edges_at(bounds, x, y) {
                             let matched_node = layout
                                 .neighbor_matching(&config.screen_name, edge, |n| {
                                     clients.values().any(|c| c.name == n.name)
@@ -1035,17 +1009,10 @@ pub fn run_server(
                                 if let Some((&cid, client)) =
                                     clients.iter().find(|(_, c)| c.name == target_name)
                                 {
-                                    let norm_x = (x - bounds.x) as f32 / bounds.width.max(1) as f32;
-                                    let norm_y =
-                                        (y - bounds.y) as f32 / bounds.height.max(1) as f32;
-                                    let (entry_x, entry_y) =
-                                        ScreenLayout::entry_coords(edge, norm_x, norm_y);
-
-                                    srv_injector.send(InjectAction::ReleaseServerStuckMods);
-                                    capturing.store(true, Ordering::SeqCst);
-                                    sync_capture_flag(true);
-                                    srv_injector.send(InjectAction::HideCursorCorner);
-
+                                    let pointer = RemotePointer::enter(
+                                        edge, bounds, x, y, client.width, client.height,
+                                    );
+                                    let (entry_x, entry_y) = pointer.coords();
                                     let srv_lang = if matches!(
                                         config.language_sync_mode,
                                         LanguageSyncMode::Bidirectional
@@ -1055,11 +1022,15 @@ pub fn run_server(
                                     } else {
                                         0
                                     };
-                                    let _ = client.send(&Message::ScreenEnter {
+                                    if !client.send(&Message::ScreenEnter {
                                         norm_x: entry_x,
                                         norm_y: entry_y,
                                         active_lang: srv_lang,
-                                    });
+                                    }) {
+                                        break;
+                                    }
+                                    srv_injector.send(InjectAction::ReleaseServerStuckMods);
+                                    hooks.set_capturing(true);
                                     // Preserve held Shift keys across screen transitions
                                     let (lshift, rshift) = held_shift_keys();
                                     if lshift {
@@ -1082,12 +1053,7 @@ pub fn run_server(
                                     active_remote = Some(ActiveRemote {
                                         client_id: cid,
                                         client_name: client.name.clone(),
-                                        exit_edge: edge,
-                                        norm_x: entry_x,
-                                        norm_y: entry_y,
-                                        width: client.width,
-                                        height: client.height,
-                                        entered_at: Instant::now(),
+                                        pointer,
                                     });
                                     batched_dx = 0;
                                     batched_dy = 0;
@@ -1097,6 +1063,7 @@ pub fn run_server(
                                         LogLevel::Info,
                                         format!("Entered client '{}' via {} edge.", target_name, edge.label()),
                                     );
+                                    break;
                                 }
                             }
                         }
@@ -1106,8 +1073,6 @@ pub fn run_server(
                     flush_move(
                         &mut active_remote,
                         &mut srv_injector,
-                        &capturing,
-                        &mut edge_cooldown_until,
                         &mut pending_sent_count,
                         batched_dx,
                         batched_dy,
@@ -1126,8 +1091,6 @@ pub fn run_server(
                     flush_move(
                         &mut active_remote,
                         &mut srv_injector,
-                        &capturing,
-                        &mut edge_cooldown_until,
                         &mut pending_sent_count,
                         batched_dx,
                         batched_dy,
@@ -1151,8 +1114,6 @@ pub fn run_server(
                     flush_move(
                         &mut active_remote,
                         &mut srv_injector,
-                        &capturing,
-                        &mut edge_cooldown_until,
                         &mut pending_sent_count,
                         batched_dx,
                         batched_dy,
@@ -1177,8 +1138,6 @@ pub fn run_server(
         flush_move(
             &mut active_remote,
             &mut srv_injector,
-            &capturing,
-            &mut edge_cooldown_until,
             &mut pending_sent_count,
             batched_dx,
             batched_dy,
@@ -1257,7 +1216,7 @@ pub fn run_server(
         }
 
         // 7. Poll server clipboard changes (text, screenshots/images CF_DIB, and video/files CF_HDROP)
-        if config.clipboard_sync && last_clip_poll.elapsed() >= Duration::from_millis(300) {
+        if config.share_clipboard() && last_clip_poll.elapsed() >= Duration::from_millis(300) {
             last_clip_poll = Instant::now();
             let seq = clipboard::sequence_number();
             if seq != last_clip_seq {
@@ -1294,10 +1253,13 @@ pub fn run_server(
                                     clip_msg_seq += 1;
                                     let writers: Vec<Arc<Mutex<TcpStream>>> =
                                         clients.values().map(|c| Arc::clone(&c.writer)).collect();
+                                    let session = Arc::downgrade(&clip_session);
                                     thread::spawn(move || {
                                         for w in writers {
                                             if let Ok(mut guard) = w.lock() {
-                                                let _ = write_message(&mut *guard, &msg);
+                                                if session.upgrade().is_some() {
+                                                    let _ = write_message(&mut *guard, &msg);
+                                                }
                                             }
                                         }
                                     });
@@ -1320,11 +1282,12 @@ pub fn run_server(
                                     clip_msg_seq += 1;
                                     let writers: Vec<Arc<Mutex<TcpStream>>> =
                                         clients.values().map(|c| Arc::clone(&c.writer)).collect();
+                                    let session = Arc::downgrade(&clip_session);
                                     clipboard::stream_files_async(paths, transfer_id, move |msg| {
                                         let mut any_ok = false;
                                         for w in &writers {
                                             if let Ok(mut guard) = w.lock() {
-                                                if write_message(&mut *guard, msg).is_ok() {
+                                                if session.upgrade().is_some() && write_message(&mut *guard, msg).is_ok() {
                                                     any_ok = true;
                                                 }
                                             }
@@ -1370,8 +1333,7 @@ pub fn run_server(
                     }
                     if active_remote.as_ref().is_some_and(|r| r.client_id == dead_id) {
                         active_remote = None;
-                        capturing.store(false, Ordering::SeqCst);
-                        sync_capture_flag(false);
+                        hooks.set_capturing(false);
                         srv_injector.send(InjectAction::ReleaseServerStuckMods);
                         set_active_screen(&state, &config.screen_name, &clients, None);
                     }
@@ -1395,8 +1357,7 @@ pub fn run_server(
                 hooks = start_hooks(HookMode::Server, raw_tx.clone(), Arc::clone(&capturing));
                 let _ = srv_injector.reattach();
                 if was_capturing {
-                    capturing.store(true, Ordering::SeqCst);
-                    sync_capture_flag(true);
+                    hooks.set_capturing(true);
                 }
                 log(
                     &state,
@@ -1404,12 +1365,6 @@ pub fn run_server(
                     format!("Switched input desktop -> '{}'", active_desk),
                 );
             }
-        }
-
-        // Keep cursor position read fresh when not capturing
-        if active_remote.is_none() {
-            let (cx, cy) = get_cursor_pos();
-            set_park_point(cx, cy);
         }
 
         // Event-driven wait: wakes in <0.1ms on any Raw Input mouse/keyboard event (no 15.6ms sleep lag!)
@@ -1420,15 +1375,16 @@ pub fn run_server(
 
     // Clean shutdown: release held keys and send immediate TCP FIN so clients reconnect right away!
     for client in clients.values() {
-        let _ = client.send(&Message::ReleaseAllKeys);
+        if active_remote.as_ref().is_some_and(|r| r.client_name == client.name) {
+            let _ = client.send(&Message::ReleaseAllKeys);
+        }
         client.shutdown();
     }
     clients.clear();
     if active_remote.is_some() {
         srv_injector.send(InjectAction::RestoreCursorCenter);
     }
-    capturing.store(false, Ordering::SeqCst);
-    sync_capture_flag(false);
+    hooks.set_capturing(false);
     hooks.stop();
     log(&state, LogLevel::Info, "Server stopped.");
 }
@@ -1440,6 +1396,7 @@ fn handle_client_connection(
     server_name: String,
     srv_w: i32,
     srv_h: i32,
+    language_only: bool,
     tx: mpsc::Sender<ClientEvent>,
     stop_flag: Arc<AtomicBool>,
 ) {
@@ -1467,6 +1424,7 @@ fn handle_client_connection(
                     &mut stream,
                     &Message::HelloAck {
                         accepted: false,
+                        language_only,
                         server_name,
                         width: srv_w,
                         height: srv_h,
@@ -1495,6 +1453,7 @@ fn handle_client_connection(
         &mut stream,
         &Message::HelloAck {
             accepted: true,
+            language_only,
             server_name,
             width: srv_w,
             height: srv_h,
@@ -1658,19 +1617,19 @@ mod tests {
         };
         let mut bounds = uhd;
         layout.ensure_server("SERVER", uhd.width, uhd.height);
-        assert_eq!(edge_at(bounds, 1919, 540), None);
+        assert_eq!(edges_at(bounds, 1919, 540).next(), None);
 
         assert!(refresh_server_bounds(&mut bounds, hd, &mut layout, "SERVER"));
-        let edge = edge_at(bounds, 1919, 540).unwrap();
+        let edge = edges_at(bounds, 1919, 540).next().unwrap();
         assert_eq!(edge, Edge::Right);
         assert_eq!(layout.neighbor("SERVER", edge).unwrap().name, "CLIENT");
         assert_eq!(layout.nodes[0].width, 1920);
-        assert_eq!(edge_at(bounds, 3839, 540), None);
+        assert_eq!(edges_at(bounds, 3839, 540).next(), None);
         assert!(!refresh_server_bounds(&mut bounds, hd, &mut layout, "SERVER"));
 
         assert!(refresh_server_bounds(&mut bounds, uhd, &mut layout, "SERVER"));
-        assert_eq!(edge_at(bounds, 1919, 540), None);
-        assert_eq!(edge_at(bounds, 3839, 540), Some(Edge::Right));
+        assert_eq!(edges_at(bounds, 1919, 540).next(), None);
+        assert_eq!(edges_at(bounds, 3839, 540).next(), Some(Edge::Right));
         assert_eq!(layout.nodes[0].height, 2160);
         assert_eq!(layout.nodes[1].width, 1920);
     }
@@ -1692,10 +1651,10 @@ mod tests {
         assert!(refresh_server_bounds(
             &mut bounds, moved, &mut layout, "SERVER"
         ));
-        assert_eq!(edge_at(bounds, -960, 0), Some(Edge::Left));
-        assert_eq!(edge_at(bounds, 959, 0), Some(Edge::Right));
-        assert_eq!(edge_at(bounds, 0, -540), Some(Edge::Top));
-        assert_eq!(edge_at(bounds, 0, 539), Some(Edge::Bottom));
-        assert_eq!(edge_at(bounds, 0, 0), None);
+        assert_eq!(edges_at(bounds, -960, 0).next(), Some(Edge::Left));
+        assert_eq!(edges_at(bounds, 959, 0).next(), Some(Edge::Right));
+        assert_eq!(edges_at(bounds, 0, -540).next(), Some(Edge::Top));
+        assert_eq!(edges_at(bounds, 0, 539).next(), Some(Edge::Bottom));
+        assert_eq!(edges_at(bounds, 0, 0).next(), None);
     }
 }
