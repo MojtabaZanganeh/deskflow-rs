@@ -2,6 +2,15 @@
 use deskflow_rs_protocol::{Edge, ScreenLayout};
 use crate::win_input::ScreenBounds;
 
+/// Windows low-level hooks can report a point past the desktop during a fast
+/// sweep. As in MSWindowsHook, project it onto the desktop before hit testing.
+pub(super) fn hook_pixel(bounds: ScreenBounds, x: i32, y: i32) -> (i32, i32) {
+    (
+        x.clamp(bounds.x, bounds.x + bounds.width - 1),
+        y.clamp(bounds.y, bounds.y + bounds.height - 1),
+    )
+}
+
 /// Check horizontal first, then vertical, so a corner can reach either neighbor.
 pub(super) fn edges_at(bounds: ScreenBounds, x: i32, y: i32) -> impl Iterator<Item = Edge> {
     let x = x - bounds.x;
@@ -35,6 +44,8 @@ pub(super) struct RemotePointer {
     height: i32,
     x: f64,
     y: f64,
+    pending_move: bool,
+    entry_pressure: Option<i32>,
 }
 
 impl RemotePointer {
@@ -50,6 +61,8 @@ impl RemotePointer {
             edge, width, height,
             x: pixel(u, width) as f64,
             y: pixel(v, height) as f64,
+            pending_move: false,
+            entry_pressure: Some(0),
         }
     }
 
@@ -57,15 +70,36 @@ impl RemotePointer {
         (wire_coord(self.x, self.width), wire_coord(self.y, self.height))
     }
 
+    pub(super) fn take_move(&mut self) -> Option<(f32, f32)> {
+        std::mem::take(&mut self.pending_move).then(|| self.coords())
+    }
+
     /// Return only when motion crosses the entry boundary. Keep fractional mouse
     /// speed between packets and carry excess motion onto the server.
     pub(super) fn advance(
         &mut self, dx: i32, dy: i32, speed: f32, bounds: ScreenBounds, inset: i32,
     ) -> Option<(i32, i32)> {
+        self.pending_move = true;
         let x = self.x + dx as f64 * speed as f64;
         let y = self.y + dy as f64 * speed as f64;
         self.x = x.clamp(0.0, (self.width - 1) as f64);
         self.y = y.clamp(0.0, (self.height - 1) as f64);
+        // At the very first pixel a single reverse count can be sensor jitter.
+        // Accumulate it only until we see inward motion or a second count. No
+        // timeout, extra entry offset or delay on a deliberate direction change.
+        if let Some(pressure) = self.entry_pressure {
+            let outward = match self.edge {
+                Edge::Right => dx.saturating_neg(),
+                Edge::Left => dx,
+                Edge::Bottom => dy.saturating_neg(),
+                Edge::Top => dy,
+            };
+            if outward >= 0 && pressure.saturating_add(outward) < 2 {
+                self.entry_pressure = Some(pressure + outward);
+                return None;
+            }
+            self.entry_pressure = None;
+        }
         let excess = match self.edge {
             Edge::Right => -x,
             Edge::Left => x - (self.width - 1) as f64,
@@ -104,6 +138,43 @@ mod tests {
     }
 
     #[test]
+    fn fast_hook_motion_reaches_each_edge_including_negative_origins() {
+        let b = ScreenBounds { x: -960, y: -540, width: 1920, height: 1080 };
+        for (x, y, edge) in [
+            (-985, 20, Edge::Left), (987, 20, Edge::Right),
+            (20, -555, Edge::Top), (20, 580, Edge::Bottom),
+        ] {
+            let (px, py) = hook_pixel(b, x, y);
+            assert_eq!(edges_at(b, px, py).next(), Some(edge));
+        }
+        assert_eq!(hook_pixel(b, 995, -580), (959, -540));
+        assert_eq!(hook_pixel(b, 958, 0), (958, 0));
+    }
+
+    #[test]
+    fn entry_filters_one_reverse_count_but_never_blocks_a_slow_return() {
+        let b = ScreenBounds::default();
+        let mut p = RemotePointer::enter(Edge::Right, b, 1919, 540, 1920, 1080);
+        assert_eq!(p.advance(-1, 0, 1.25, b, 4), None);
+        assert_eq!(p.advance(0, 5, 1.25, b, 4), None);
+        assert_eq!(p.advance(-1, 0, 1.25, b, 4), Some((1915, 546)));
+        assert_eq!(p.coords().0, 0.0);
+    }
+
+    #[test]
+    fn coalesce_only_outbound_positions_and_keep_the_first_crossing() {
+        let b = ScreenBounds::default();
+        for y in 1..1079 {
+            let mut p = RemotePointer::enter(Edge::Right, b, 1919, y, 1920, 1080);
+            assert_eq!(p.take_move(), None);
+            let back = [1, 1, -4, 5].into_iter().find_map(|dx| p.advance(dx, 0, 1.0, b, 1));
+            assert_eq!(back, Some((1918, y)));
+            assert_eq!(p.take_move(), Some((0.0, fraction(y, 1080))));
+            assert_eq!(p.take_move(), None);
+        }
+    }
+
+    #[test]
     fn first_pixel_and_immediate_return_on_every_side() {
         let b = ScreenBounds::default();
         for (edge, x, y, dx, dy, entry, back) in [
@@ -114,7 +185,8 @@ mod tests {
         ] {
             let mut p = RemotePointer::enter(edge, b, x, y, 1920, 1080);
             assert_eq!(p.coords(), entry);
-            assert_eq!(p.advance(dx, dy, 1.0, b, 1), Some(back));
+            assert_eq!(p.advance(2 * dx, 2 * dy, 1.0, b, 1), Some(back));
+            assert_eq!(p.take_move(), Some(entry));
         }
     }
 

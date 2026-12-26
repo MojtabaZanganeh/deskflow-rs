@@ -188,17 +188,11 @@ fn main() -> eframe::Result<()> {
         height: 32,
     };
 
-    let init_size = if config.role == deskflow_rs_protocol::AppRole::Server {
-        [476.0, 579.0]
-    } else {
-        [476.0, 480.0]
-    };
-
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(WINDOW_TITLE)
             .with_icon(std::sync::Arc::new(icon))
-            .with_inner_size(init_size)
+            .with_inner_size(DeskflowApp::compact_size_for_role(config.role))
             .with_min_inner_size([440.0, 410.0])
             .with_visible(!start_hidden),
         ..Default::default()

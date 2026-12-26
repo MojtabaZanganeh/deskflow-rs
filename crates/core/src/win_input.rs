@@ -81,10 +81,25 @@ pub struct HookHandle {
 }
 
 impl HookHandle {
-    pub fn set_capturing(&self, active: bool) {
-        self.capturing.store(active, Ordering::SeqCst);
-        sync_capture_flag(active);
-        self.set_cursor_hidden(active);
+    pub fn set_capturing(&self, active: bool) -> bool {
+        // The hook thread changes its capture flag and hider in one operation.
+        let ok = self.set_cursor_hidden(active);
+        self.capturing.store(active && ok, Ordering::SeqCst);
+        if !ok {
+            sync_capture_flag(false);
+        }
+        ok
+    }
+
+    pub fn return_at(&self, x: i32, y: i32) -> bool {
+        #[cfg(windows)]
+        if cursor::return_at(self.cursor_window, x, y) {
+            self.capturing.store(false, Ordering::SeqCst);
+            return true;
+        }
+        let _ = (x, y);
+        self.set_capturing(false);
+        false
     }
 
     pub fn set_cursor_hidden(&self, hidden: bool) -> bool {

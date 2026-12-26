@@ -1,4 +1,3 @@
-use std::io;
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -190,7 +189,11 @@ fn run_client_session(
     };
 
     config.language_only = language_only;
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+    // This reader has its own thread. A timeout partway through read_exact
+    // would discard the frame prefix and desynchronize subsequent input.
+    if stream.set_read_timeout(None).is_err() {
+        return false;
+    }
     let writer = match stream.try_clone() {
         Ok(w) => Arc::new(Mutex::new(w)),
         Err(_) => return false,
@@ -238,7 +241,7 @@ fn run_client_session(
     }
 
     // Keep a handle to force-shutdown the socket on keep-alive timeout so reader_handle exits immediately
-    let shutdown_sock = stream.try_clone().ok();
+    let Ok(shutdown_sock) = stream.try_clone() else { return false; };
     // Separate reader thread so sending Alt+Shift from client is instant (sub-ms)
     let (net_tx, net_rx) = mpsc::channel::<Message>();
     let net_alive = Arc::new(AtomicBool::new(true));
@@ -253,14 +256,6 @@ fn run_client_session(
                         if net_tx.send(msg).is_err() {
                             break;
                         }
-                    }
-                    Err(deskflow_rs_protocol::CodecError::Io(ref e))
-                        if matches!(
-                            e.kind(),
-                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                        ) =>
-                    {
-                        continue;
                     }
                     Err(_) => break,
                 }
@@ -287,9 +282,8 @@ fn run_client_session(
     };
     let mut last_attach_warn_desk = String::new();
     if initial_attach.attached && !config.language_only {
-        // Ensure cursor is visible on the REAL active input desktop as soon as the session starts
+        // Prepare a mouse-less client without moving its local pointer.
         injector.send(InjectAction::EnsureClientCursor);
-        injector.send(InjectAction::RestoreCursorCenter);
     }
     if let Ok(mut s) = state.lock() {
         if initial_attach.attached && !initial_attach.desktop_name.is_empty() {
@@ -388,8 +382,7 @@ fn run_client_session(
         let flush_abs = |pending_abs: &mut Option<(f32, f32)>,
                          injector: &mut InputInjector,
                          hooks: &mut HookHandle,
-                         current_desktop: &mut String,
-                         is_entered: bool| {
+                         current_desktop: &mut String| {
             if let Some((norm_x, norm_y)) = pending_abs.take() {
                 if let Some(res) = injector.send(InjectAction::MouseAbs { norm_x, norm_y }) {
                     if res.attached
@@ -400,9 +393,7 @@ fn run_client_session(
                         hooks.stop();
                         let cap_dummy = Arc::new(AtomicBool::new(false));
                         *hooks = start_hooks(HookMode::ClientPassive, raw_tx.clone(), cap_dummy);
-                        if res.desktop_name.eq_ignore_ascii_case("Winlogon") && is_entered {
-                            injector.send(InjectAction::RestoreCursorCenter);
-                        }
+
                         if let Ok(mut s) = state.lock() {
                             s.push_log(
                                 LogLevel::Info,
@@ -430,15 +421,13 @@ fn run_client_session(
                     norm_y,
                     active_lang,
                 } => {
-                    pending_abs = None;
                     is_entered = true;
-                    hooks.set_cursor_hidden(false);
                     injector.send(InjectAction::EnsureClientCursor);
-                    if let Some(res) = injector.send(InjectAction::MouseAbs { norm_x, norm_y }) {
-                        if res.attached && !res.desktop_name.is_empty() {
-                            current_desktop = res.desktop_name;
-                        }
-                    }
+                    // Move to the new entry pixel before uncovering the previous exit.
+                    pending_abs = Some((norm_x, norm_y));
+                    flush_abs(&mut pending_abs, &mut injector, hooks, &mut current_desktop);
+                    injector.flush();
+                    hooks.set_cursor_hidden(false);
                     if let Ok(mut s) = state.lock() {
                         s.active_screen = config.screen_name.clone();
                         if let Some(p) = s.peers.first_mut() {
@@ -457,19 +446,17 @@ fn run_client_session(
                     }
                 }
                 Message::ScreenLeave => {
-                    flush_abs(
-                        &mut pending_abs,
-                        &mut injector,
-                        hooks,
-                        &mut current_desktop,
-                        is_entered,
-                    );
+                    flush_abs(&mut pending_abs, &mut injector, hooks, &mut current_desktop);
                     injector.send(InjectAction::ReleaseAllKeys);
                     // Only hide the client cursor when returning control after a real ScreenEnter
                     if is_entered {
                         is_entered = false;
                         injector.flush();
-                        hooks.set_cursor_hidden(true);
+                        if !hooks.set_cursor_hidden(true) {
+                            if let Ok(mut s) = state.lock() {
+                                s.push_log(LogLevel::Warn, "Could not hide the client cursor at the exit pixel.");
+                            }
+                        }
                     }
                     if let Ok(mut s) = state.lock() {
                         s.active_screen = server_name.clone();
@@ -482,22 +469,13 @@ fn run_client_session(
                     pending_abs = Some((norm_x, norm_y));
                 }
                 Message::MouseMoveRel { dx, dy } => {
-                    flush_abs(
-                        &mut pending_abs,
-                        &mut injector,
-                        hooks,
-                        &mut current_desktop,
-                        is_entered,
-                    );
+                    flush_abs(&mut pending_abs, &mut injector, hooks, &mut current_desktop);
                     if let Some(res) = injector.send(InjectAction::MouseRel { dx, dy }) {
                         if res.attached && !res.desktop_name.is_empty() && res.desktop_name != current_desktop {
                             current_desktop = res.desktop_name.clone();
                             hooks.stop();
                             let cap_dummy = Arc::new(AtomicBool::new(false));
                             *hooks = start_hooks(HookMode::ClientPassive, raw_tx.clone(), cap_dummy);
-                            if res.desktop_name.eq_ignore_ascii_case("Winlogon") && is_entered {
-                                injector.send(InjectAction::RestoreCursorCenter);
-                            }
                             if let Ok(mut s) = state.lock() {
                                 s.push_log(
                                     LogLevel::Info,
@@ -508,23 +486,11 @@ fn run_client_session(
                     }
                 }
                 Message::MouseButton { button, pressed } => {
-                    flush_abs(
-                        &mut pending_abs,
-                        &mut injector,
-                        hooks,
-                        &mut current_desktop,
-                        is_entered,
-                    );
+                    flush_abs(&mut pending_abs, &mut injector, hooks, &mut current_desktop);
                     injector.send(InjectAction::MouseButton { button, pressed });
                 }
                 Message::MouseWheel { dx, dy } => {
-                    flush_abs(
-                        &mut pending_abs,
-                        &mut injector,
-                        hooks,
-                        &mut current_desktop,
-                        is_entered,
-                    );
+                    flush_abs(&mut pending_abs, &mut injector, hooks, &mut current_desktop);
                     injector.send(InjectAction::MouseWheel { dx, dy });
                 }
                 Message::KeyEvent {
@@ -533,13 +499,7 @@ fn run_client_session(
                     extended,
                     pressed,
                 } => {
-                    flush_abs(
-                        &mut pending_abs,
-                        &mut injector,
-                        hooks,
-                        &mut current_desktop,
-                        is_entered,
-                    );
+                    flush_abs(&mut pending_abs, &mut injector, hooks, &mut current_desktop);
                     if let Some(res) = injector.send(InjectAction::Key {
                         vk,
                         scan,
@@ -561,13 +521,7 @@ fn run_client_session(
                     }
                 }
                 Message::ReleaseAllKeys => {
-                    flush_abs(
-                        &mut pending_abs,
-                        &mut injector,
-                        hooks,
-                        &mut current_desktop,
-                        is_entered,
-                    );
+                    flush_abs(&mut pending_abs, &mut injector, hooks, &mut current_desktop);
                     injector.send(InjectAction::ReleaseAllKeys);
                 }
                 Message::LanguageSync {
@@ -720,13 +674,7 @@ fn run_client_session(
         }
 
         // Flush latest coalesced mouse position immediately before any polling work
-        flush_abs(
-            &mut pending_abs,
-            &mut injector,
-            hooks,
-            &mut current_desktop,
-            is_entered,
-        );
+        flush_abs(&mut pending_abs, &mut injector, hooks, &mut current_desktop);
 
         if pending_recv_count > 0 && last_stats_flush.elapsed() >= Duration::from_millis(50) {
             if let Ok(mut s) = state.lock() {
@@ -903,7 +851,6 @@ fn run_client_session(
             {
                 let res = injector.reattach();
                 if res.attached {
-                    let prev_desk = std::mem::take(&mut current_desktop);
                     current_desktop = if res.desktop_name.is_empty() {
                         active_desk.clone()
                     } else {
@@ -913,18 +860,9 @@ fn run_client_session(
                     hooks.stop();
                     let cap_dummy = Arc::new(AtomicBool::new(false));
                     *hooks = start_hooks(HookMode::ClientPassive, raw_tx.clone(), cap_dummy);
-                    // Make the pointer immediately visible on boot attach, after login (Winlogon -> Default),
-                    // or when UAC Secure Desktop appears while controlling the client.
+                    // Never reposition the local cursor on login or a desktop switch.
                     if !config.language_only {
                         injector.send(InjectAction::EnsureClientCursor);
-                    }
-                    let became_visible_after_boot = prev_desk.is_empty();
-                    let logged_in_to_default = prev_desk.eq_ignore_ascii_case("Winlogon")
-                        && current_desktop.eq_ignore_ascii_case("Default");
-                    let entered_uac =
-                        current_desktop.eq_ignore_ascii_case("Winlogon") && is_entered;
-                    if !config.language_only && (became_visible_after_boot || logged_in_to_default || entered_uac) {
-                        injector.send(InjectAction::RestoreCursorCenter);
                     }
                     if let Ok(mut s) = state.lock() {
                         s.push_log(
@@ -971,9 +909,7 @@ fn run_client_session(
     injector.stop_worker();
     hooks.set_cursor_hidden(false);
     net_alive.store(false, Ordering::SeqCst);
-    if let Some(s) = shutdown_sock {
-        let _ = s.shutdown(Shutdown::Both);
-    }
+    let _ = shutdown_sock.shutdown(Shutdown::Both);
     if let Some(h) = reader_handle {
         let _ = h.join();
     }

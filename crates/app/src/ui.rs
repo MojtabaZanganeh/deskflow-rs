@@ -335,9 +335,10 @@ impl DeskflowApp {
         self.engine.start(self.config.clone());
     }
 
-    fn compact_size_for_role(role: AppRole) -> Vec2 {
+    pub(crate) fn compact_size_for_role(role: AppRole) -> Vec2 {
         match role {
-            AppRole::Server => Vec2::new(476.0, 579.0),
+            // Leave room for the sharing switch and its spacing above the peer summary.
+            AppRole::Server => Vec2::new(476.0, 632.0),
             AppRole::Client => Vec2::new(476.0, 480.0),
         }
     }

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use deskflow_rs_protocol::codec::{read_magic, write_magic};
 use deskflow_rs_protocol::{
-    read_message, write_message, AppConfig, Edge, LanguageSyncMode, Message, ScreenLayout,
+    read_message, write_message, AppConfig, LanguageSyncMode, Message, ScreenLayout,
     PROTOCOL_VERSION,
 };
 
@@ -67,7 +67,7 @@ fn refresh_server_bounds(
 }
 
 mod pointer;
-use pointer::{edges_at, RemotePointer};
+use pointer::{edges_at, hook_pixel, RemotePointer};
 
 enum ClientEvent {
     Connected {
@@ -724,52 +724,24 @@ pub fn run_server(
             }
         }
 
-        // 4. Process local Windows input hook events with mouse coalescing for silky 1000Hz smoothness
-        let mut batched_dx: i32 = 0;
-        let mut batched_dy: i32 = 0;
-        let flush_move = |active_remote: &mut Option<ActiveRemote>,
-                              srv_injector: &mut InputInjector,
-                              pending_sent_count: &mut u64,
-                              dx: i32,
-                              dy: i32| {
-            if dx == 0 && dy == 0 {
-                return;
-            }
-            if let Some(remote) = active_remote.as_mut() {
-                if let Some((return_x, return_y)) = remote.pointer.advance(
-                    dx, dy, mouse_speed, bounds, config.edge_deadzone_px,
-                ) {
-                    let cid = remote.client_id;
-                    let cname = remote.client_name.clone();
-                    *active_remote = None;
-                    hooks.set_capturing(false);
-                    srv_injector.send(InjectAction::ReleaseServerStuckMods);
-                    srv_injector.send(InjectAction::SetCursorPos {
-                        x: return_x,
-                        y: return_y,
-                    });
-                    if let Some(c) = clients.get(&cid) {
-                        c.send(&Message::ReleaseAllKeys);
-                        c.send(&Message::ScreenLeave);
-                    }
-                    set_active_screen(&state, &config.screen_name, &clients, None);
-                    log(&state, LogLevel::Info, format!("Left client '{}' -> server.", cname));
-                } else {
-                    let (norm_x, norm_y) = remote.pointer.coords();
+        // Test every delta in order. Only coalesce the outgoing absolute moves:
+        // averaging a crossing and a reversal would lose the screen transition.
+        let flush_move = |active: &mut Option<ActiveRemote>, sent: &mut u64| {
+            if let Some(remote) = active {
+                if let Some((norm_x, norm_y)) = remote.pointer.take_move() {
                     if let Some(c) = clients.get(&remote.client_id) {
                         if c.send(&Message::MouseMoveAbs { norm_x, norm_y }) {
-                            *pending_sent_count += 1;
+                            *sent += 1;
                         }
                     }
                 }
             }
         };
 
+
         while let Some(ev) = first_raw.take().or_else(|| raw_rx.try_recv().ok()) {
             match ev {
                 RawInputEvent::EmergencyReturn => {
-                    batched_dx = 0;
-                    batched_dy = 0;
                     if let Some(remote) = active_remote.take() {
                         if let Some(c) = clients.get(&remote.client_id) {
                             c.send(&Message::ReleaseAllKeys);
@@ -790,8 +762,6 @@ pub fn run_server(
                     }
                 }
                 RawInputEvent::TogglePause => {
-                    batched_dx = 0;
-                    batched_dy = 0;
                     paused = !paused;
                     if paused {
                         if let Some(remote) = active_remote.take() {
@@ -991,13 +961,31 @@ pub fn run_server(
                     }
                 }
                 RawInputEvent::MouseDelta { dx, dy } => {
-                    if active_remote.is_some() {
-                        batched_dx = batched_dx.saturating_add(dx);
-                        batched_dy = batched_dy.saturating_add(dy);
+                    let back = active_remote.as_mut().and_then(|remote| {
+                        remote.pointer.advance(dx, dy, mouse_speed, bounds, config.edge_deadzone_px)
+                    });
+                    if let Some((x, y)) = back {
+                        // Include the exact exit pixel even if a fast move skipped over it.
+                        flush_move(&mut active_remote, &mut pending_sent_count);
+                        if let Some(remote) = active_remote.take() {
+                            if !hooks.return_at(x, y) {
+                                srv_injector.send(InjectAction::SetCursorPos { x, y });
+                            }
+                            srv_injector.send(InjectAction::ReleaseServerStuckMods);
+                            if let Some(c) = clients.get(&remote.client_id) {
+                                c.send(&Message::ReleaseAllKeys);
+                                c.send(&Message::ScreenLeave);
+                            }
+                            set_active_screen(&state, &config.screen_name, &clients, None);
+                            log(&state, LogLevel::Info, format!(
+                                "Left client '{}' -> server at ({}, {}).", remote.client_name, x, y
+                            ));
+                        }
                     }
                 }
                 RawInputEvent::MousePosition { x, y } => {
                     if !paused && !config.language_only && active_remote.is_none() && !clients.is_empty() {
+                        let (x, y) = hook_pixel(bounds, x, y);
                         for edge in edges_at(bounds, x, y) {
                             let matched_node = layout
                                 .neighbor_matching(&config.screen_name, edge, |n| {
@@ -1013,6 +1001,12 @@ pub fn run_server(
                                         edge, bounds, x, y, client.width, client.height,
                                     );
                                     let (entry_x, entry_y) = pointer.coords();
+                                    // Start collecting motion before querying the layout or
+                                    // writing to TCP, so quick sweeps keep their inward deltas.
+                                    if !hooks.set_capturing(true) {
+                                        log(&state, LogLevel::Warn, "Could not capture server pointer. Keeping control local.");
+                                        break;
+                                    }
                                     let srv_lang = if matches!(
                                         config.language_sync_mode,
                                         LanguageSyncMode::Bidirectional
@@ -1027,10 +1021,10 @@ pub fn run_server(
                                         norm_y: entry_y,
                                         active_lang: srv_lang,
                                     }) {
+                                        hooks.return_at(x, y);
                                         break;
                                     }
                                     srv_injector.send(InjectAction::ReleaseServerStuckMods);
-                                    hooks.set_capturing(true);
                                     // Preserve held Shift keys across screen transitions
                                     let (lshift, rshift) = held_shift_keys();
                                     if lshift {
@@ -1055,13 +1049,11 @@ pub fn run_server(
                                         client_name: client.name.clone(),
                                         pointer,
                                     });
-                                    batched_dx = 0;
-                                    batched_dy = 0;
                                     set_active_screen(&state, &target_name, &clients, Some(cid));
                                     log(
                                         &state,
                                         LogLevel::Info,
-                                        format!("Entered client '{}' via {} edge.", target_name, edge.label()),
+                                        format!("Entered client '{}' via {} edge at ({}, {}).", target_name, edge.label(), x, y),
                                     );
                                     break;
                                 }
@@ -1070,15 +1062,7 @@ pub fn run_server(
                     }
                 }
                 RawInputEvent::MouseButton { button, pressed } => {
-                    flush_move(
-                        &mut active_remote,
-                        &mut srv_injector,
-                        &mut pending_sent_count,
-                        batched_dx,
-                        batched_dy,
-                    );
-                    batched_dx = 0;
-                    batched_dy = 0;
+                    flush_move(&mut active_remote, &mut pending_sent_count);
                     if let Some(remote) = &active_remote {
                         if let Some(c) = clients.get(&remote.client_id) {
                             if c.send(&Message::MouseButton { button, pressed }) {
@@ -1088,15 +1072,7 @@ pub fn run_server(
                     }
                 }
                 RawInputEvent::MouseWheel { dx, dy } => {
-                    flush_move(
-                        &mut active_remote,
-                        &mut srv_injector,
-                        &mut pending_sent_count,
-                        batched_dx,
-                        batched_dy,
-                    );
-                    batched_dx = 0;
-                    batched_dy = 0;
+                    flush_move(&mut active_remote, &mut pending_sent_count);
                     if let Some(remote) = &active_remote {
                         if let Some(c) = clients.get(&remote.client_id) {
                             if c.send(&Message::MouseWheel { dx, dy }) {
@@ -1111,15 +1087,7 @@ pub fn run_server(
                     extended,
                     pressed,
                 } => {
-                    flush_move(
-                        &mut active_remote,
-                        &mut srv_injector,
-                        &mut pending_sent_count,
-                        batched_dx,
-                        batched_dy,
-                    );
-                    batched_dx = 0;
-                    batched_dy = 0;
+                    flush_move(&mut active_remote, &mut pending_sent_count);
                     if let Some(remote) = &active_remote {
                         if let Some(c) = clients.get(&remote.client_id) {
                             if c.send(&Message::KeyEvent {
@@ -1135,13 +1103,7 @@ pub fn run_server(
                 }
             }
         }
-        flush_move(
-            &mut active_remote,
-            &mut srv_injector,
-            &mut pending_sent_count,
-            batched_dx,
-            batched_dy,
-        );
+        flush_move(&mut active_remote, &mut pending_sent_count);
 
         if pending_sent_count > 0 && last_stats_flush.elapsed() >= Duration::from_millis(50) {
             if let Ok(mut s) = state.lock() {
@@ -1356,8 +1318,14 @@ pub fn run_server(
                 hooks.stop();
                 hooks = start_hooks(HookMode::Server, raw_tx.clone(), Arc::clone(&capturing));
                 let _ = srv_injector.reattach();
-                if was_capturing {
-                    hooks.set_capturing(true);
+                if was_capturing && !hooks.set_capturing(true) {
+                    if let Some(remote) = active_remote.take() {
+                        if let Some(c) = clients.get(&remote.client_id) {
+                            c.send(&Message::ReleaseAllKeys);
+                            c.send(&Message::ScreenLeave);
+                        }
+                        set_active_screen(&state, &config.screen_name, &clients, None);
+                    }
                 }
                 log(
                     &state,
@@ -1600,6 +1568,7 @@ fn log(state: &Arc<Mutex<EngineSnapshot>>, level: LogLevel, msg: impl Into<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+    use deskflow_rs_protocol::Edge;
 
     #[test]
     fn right_edge_tracks_resolution_changes_without_reconnecting() {

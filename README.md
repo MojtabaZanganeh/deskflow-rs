@@ -13,7 +13,7 @@
 
 - **Bidirectional `Alt + Shift` Language Sync:** Press `Alt + Shift` on either **Server** or **Client** to switch **both** Windows PCs to the exact same language without ping-pong loops or double-toggles.
 - **Native Windows Hooks + Raw Input:** Pure Rust `WH_KEYBOARD_LL` / `WH_MOUSE_LL` + hardware `WM_INPUT` (Raw Input) mouse deltas for unclamped smooth movement, plus `SendInput` injection on the client.
-- **Screen edges:** The pointer enters at the first pixel of the adjoining screen. The inactive pointer is hidden at the center of its primary monitor.
+- **Screen edges:** The pointer enters at the first pixel of the adjoining screen. On return, the client hides its pointer at the exit edge. Moving the client's own mouse reveals it again.
 - **Language only:** On the server, turn off **Share mouse & keyboard** to stop sharing the mouse, keyboard and clipboard while keeping the configured language sync. Turn it back on to resume. Update both PCs for the full behavior.
 - **Client Mouse Speed Slider:** Live sensitivity slider (`0.25x` – `3.00x`) in **Settings**.
 - **Startup & System Tray:** Optional launch at Windows login (`HKCU\...\Run` with `--minimized`), auto-start Server/Client on launch, close-to-tray, single-instance guard, and custom brand icon.
