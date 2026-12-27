@@ -39,9 +39,31 @@ unsafe fn settle_cursor(hwnd: HWND) {
             _ => stable += 1,
         }
         if stable == 2 {
-            break;
+            return;
         }
     }
+    #[cfg(test)]
+    describe_cursor(hwnd);
+}
+
+#[cfg(test)]
+unsafe fn describe_cursor(hwnd: HWND) {
+    let name = |w| {
+        let mut buf = [0u16; 128];
+        let n = GetClassNameW(w, buf.as_mut_ptr(), buf.len() as i32);
+        String::from_utf16_lossy(&buf[..n as usize])
+    };
+    let mut info: CURSORINFO = std::mem::zeroed();
+    info.cbSize = std::mem::size_of::<CURSORINFO>() as u32;
+    GetCursorInfo(&mut info);
+    let mut rect: RECT = std::mem::zeroed();
+    GetWindowRect(hwnd, &mut rect);
+    let pos = get_cursor_pos();
+    let hit = WindowFromPoint(POINT { x: pos.0, y: pos.1 });
+    eprintln!("pointer={pos:?} rect={:?} hider={hwnd:?} count={} visible={} hit={hit:?} {:?} fg={:?} flags={} cursor={:?} blank={:?} refreshes={}",
+        (rect.left, rect.top, rect.right, rect.bottom), GetWindowLongW(hwnd, HIDE_COUNT),
+        IsWindowVisible(hwnd), name(hit), name(GetForegroundWindow()), info.flags,
+        info.hCursor, blank_cursor(), GetWindowLongW(hwnd, REFRESHES));
 }
 
 // Like the registered window class, this transparent cursor lives for the
@@ -275,7 +297,14 @@ mod tests {
 
     fn assert_hidden_at(hooks: &HookHandle, (x, y): (i32, i32)) {
         let covered = || unsafe { WindowFromPoint(POINT { x, y }) as isize == hooks.cursor_window };
-        wait_for(|| get_cursor_pos() == (x, y) && covered() && hidden());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while get_cursor_pos() != (x, y) || !covered() || !hidden() {
+            if Instant::now() >= deadline {
+                unsafe { describe_cursor(hooks.cursor_window as HWND); }
+                panic!("expected pointer hidden at ({x}, {y})");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let mut visible_samples = Vec::new();
         for sample in 1..=15 {
             std::thread::sleep(Duration::from_millis(10));
