@@ -272,14 +272,14 @@ pub fn run_server(
                     sync_server_when_on_client,
                     fallback_hotkey_pulse,
                 } => {
-                    config.language_sync_mode = mode;
                     config.detect_alt_shift_chord = detect_alt_shift_chord;
                     config.sync_os_layout_changes = sync_os_layout_changes;
                     config.sync_server_when_on_client = sync_server_when_on_client;
                     config.fallback_hotkey_pulse = fallback_hotkey_pulse;
-                    lang_guard.reconfigure(sends(mode, AppRole::Server));
-                    // Propagate direction mode to all connected Clients immediately so changing it
-                    // on the Server always enforces the exact same mode on both PCs!
+                    if !lang_guard.set_mode_from_settings(&mut config, mode) {
+                        log(&state, LogLevel::Info, "Language options updated.");
+                        continue;
+                    }
                     let mode_msg = Message::SetLanguageSyncMode { mode, language_only: config.language_only };
                     for client in clients.values() {
                         let _ = client.send(&mode_msg);
@@ -740,10 +740,9 @@ pub fn run_server(
             last_stats_flush = Instant::now();
         }
 
-        // Poll and verify language changes without blocking pointer delivery.
-        let watch_os = router.active.is_none()
-            || config.language_sync_mode != LanguageSyncMode::Bidirectional;
-        if let Some(msg) = lang_guard.tick(&config, &state, watch_os) {
+        // A taskbar or Win+Space change can settle after the pointer crosses.
+        // Only the physical chord handler above depends on pointer ownership.
+        if let Some(msg) = lang_guard.tick(&config, &state) {
             let sent = clients.values().filter(|c| c.send(&msg)).count();
             if let Ok(mut s) = state.lock() {
                 s.packets_sent += sent as u64;

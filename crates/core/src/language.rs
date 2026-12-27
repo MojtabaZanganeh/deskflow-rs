@@ -1,5 +1,8 @@
 mod sync;
 
+#[cfg(all(test, windows))]
+mod windows_test;
+
 pub use sync::LanguageGuard;
 pub(crate) use sync::{accept_sequence, sends};
 

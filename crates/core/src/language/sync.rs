@@ -63,6 +63,7 @@ pub struct LanguageGuard {
     next_seq: u64,
     pending: Option<Pending>,
     announce: bool,
+    mode_from_server: bool,
     chord_until: Instant,
     next_poll: Instant,
     reading: Option<Receiver<Sample>>,
@@ -83,6 +84,7 @@ impl LanguageGuard {
             next_seq: 1,
             pending: None,
             announce: false,
+            mode_from_server: false,
             chord_until: now,
             next_poll: now,
             reading: None,
@@ -104,7 +106,37 @@ impl LanguageGuard {
         self.next_poll = Instant::now();
     }
 
-    pub(crate) fn reconfigure(&mut self, announce: bool) {
+    // Client option updates carry the locally saved direction, which can differ
+    // from the direction negotiated for this connection.
+    pub(crate) fn set_mode_from_settings(&mut self, config: &mut AppConfig, mode: LanguageSyncMode) -> bool {
+        !self.mode_from_server && self.change_mode(config, mode)
+    }
+
+    pub(crate) fn set_mode_from_server(&mut self, config: &mut AppConfig, mode: LanguageSyncMode) -> bool {
+        let first = !self.mode_from_server;
+        self.mode_from_server = true;
+        let changed = self.change_mode(config, mode);
+        // A fresh session needs a client snapshot even when reconnecting to the
+        // same mode. Subsequent frames can just be input sharing toggles.
+        if first && !changed && mode == LanguageSyncMode::ClientToServer {
+            self.announce();
+        }
+        changed
+    }
+
+    fn change_mode(&mut self, config: &mut AppConfig, mode: LanguageSyncMode) -> bool {
+        if config.language_sync_mode == mode {
+            return false;
+        }
+        config.language_sync_mode = mode;
+        self.reconfigure(match config.role {
+            AppRole::Server => sends(mode, AppRole::Server),
+            AppRole::Client => mode == LanguageSyncMode::ClientToServer,
+        });
+        true
+    }
+
+    fn reconfigure(&mut self, announce: bool) {
         self.pending = None;
         self.last_published = None;
         self.announce = announce;
@@ -177,6 +209,9 @@ impl LanguageGuard {
     }
 
     pub(crate) fn packet(&mut self, lang_id: u16, hkl: u64, source: String) -> Message {
+        // A broadcast (including a client relay) already supplies the joining
+        // peer's snapshot. A delayed server fallback must not undo that layout.
+        self.announce = false;
         let seq = self.next_seq;
         self.next_seq += 1;
         Message::LanguageSync { lang_id, hkl, seq, source }
@@ -206,9 +241,6 @@ impl LanguageGuard {
                 // of a fallback chord, must never be published as local changes.
                 self.known = active;
                 let p = self.pending.take().unwrap();
-                if p.local && ok {
-                    self.announce = false;
-                }
                 return Action::Completed { source: p.source, lang: p.lang, local: p.local, ok };
             }
             if now >= p.retry {
@@ -251,7 +283,6 @@ impl LanguageGuard {
         &mut self,
         config: &AppConfig,
         state: &Mutex<EngineSnapshot>,
-        watch_os: bool,
     ) -> Option<Message> {
         let now = Instant::now();
         let Some(rx) = &self.reading else {
@@ -273,7 +304,7 @@ impl LanguageGuard {
         let action = self.observe(
             now,
             &sample,
-            watch_os && config.sync_os_layout_changes,
+            config.sync_os_layout_changes,
             config.fallback_hotkey_pulse,
         );
         let fast = self.chord_until > now || self.pending.is_some() || self.candidate.is_some();
@@ -332,7 +363,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         tx.send(sample(active, target)).unwrap();
         guard.reading = Some(rx);
-        guard.tick(config, &Mutex::new(EngineSnapshot::default()), true)
+        guard.tick(config, &Mutex::new(EngineSnapshot::default()))
     }
 
     #[test]
@@ -470,6 +501,106 @@ mod tests {
                     assert!(deliver(&mut guard, &config, EN, None).is_none());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn saved_client_options_cannot_override_the_negotiated_direction() {
+        use LanguageSyncMode::*;
+        let mut config = AppConfig {
+            role: AppRole::Client, language_sync_mode: Disabled, ..AppConfig::default()
+        };
+        let mut guard = LanguageGuard::new_with_hkl(EN);
+        assert!(guard.set_mode_from_server(&mut config, Bidirectional));
+        guard.from_server(0x0429, FAS, "server".into(), "client");
+        config.fallback_hotkey_pulse = false;
+        assert!(!guard.set_mode_from_settings(&mut config, Disabled));
+        assert_eq!(config.language_sync_mode, Bidirectional);
+        assert_eq!(guard.pending.as_ref().unwrap().hint, FAS);
+        assert!(deliver(&mut guard, &config, FAS, Some(FAS)).is_none());
+        guard.chord();
+        assert!(matches!(deliver(&mut guard, &config, EN, None),
+            Some(Message::LanguageSync { hkl: EN, seq: 1, .. })));
+        assert!(guard.set_mode_from_server(&mut config, Disabled));
+        assert_eq!(config.language_sync_mode, Disabled);
+    }
+
+    #[test]
+    fn client_announces_once_per_connection_or_change_to_client_to_server() {
+        use LanguageSyncMode::*;
+        let mut config = AppConfig {
+            role: AppRole::Client, language_sync_mode: ClientToServer, ..AppConfig::default()
+        };
+        for active in [FA, FAS] {
+            let mut guard = LanguageGuard::new_with_hkl(active);
+            assert!(!guard.set_mode_from_server(&mut config, ClientToServer));
+            assert!(matches!(deliver(&mut guard, &config, active, None),
+                Some(Message::LanguageSync { seq: 1, hkl, .. }) if hkl == active));
+            for sharing_only in [true, false] {
+                config.language_only = sharing_only;
+                assert!(!guard.set_mode_from_server(&mut config, ClientToServer));
+                assert!(deliver(&mut guard, &config, active, None).is_none());
+            }
+            assert!(guard.set_mode_from_server(&mut config, Bidirectional));
+            assert!(deliver(&mut guard, &config, active, None).is_none());
+            assert!(guard.set_mode_from_server(&mut config, ClientToServer));
+            assert!(matches!(deliver(&mut guard, &config, active, None),
+                Some(Message::LanguageSync { seq: 2, .. })));
+        }
+    }
+
+    #[test]
+    fn server_option_changes_preserve_verification_and_do_not_rebroadcast() {
+        use LanguageSyncMode::*;
+        let mut config = AppConfig { role: AppRole::Server, ..AppConfig::default() };
+        let mut guard = LanguageGuard::new_with_hkl(EN);
+        guard.request(0x0429, FA, "client".into(), false);
+        config.detect_alt_shift_chord = false;
+        assert!(!guard.set_mode_from_settings(&mut config, Bidirectional));
+        assert_eq!(guard.pending.as_ref().unwrap().hint, FA);
+        assert!(deliver(&mut guard, &config, FA, Some(FA)).is_none());
+        assert!(deliver(&mut guard, &config, FA, None).is_none());
+        assert!(guard.set_mode_from_settings(&mut config, ServerToClient));
+        assert!(matches!(deliver(&mut guard, &config, FA, None),
+            Some(Message::LanguageSync { seq: 1, hkl: FA, .. })));
+    }
+
+    #[test]
+    fn server_layout_change_can_settle_after_screen_entry() {
+        let mut config = AppConfig { role: AppRole::Server, ..AppConfig::default() };
+        let mut guard = LanguageGuard::new_with_hkl(EN);
+        assert!(deliver(&mut guard, &config, FA, None).is_none());
+        assert_eq!(guard.active_lang(), 0); // ScreenEnter must omit the stale EN.
+        assert!(matches!(deliver(&mut guard, &config, FA, None),
+            Some(Message::LanguageSync { seq: 1, hkl: FA, .. })));
+        assert!(deliver(&mut guard, &config, FA, None).is_none());
+
+        config.sync_os_layout_changes = false;
+        assert!(deliver(&mut guard, &config, EN, None).is_none());
+        assert!(deliver(&mut guard, &config, EN, None).is_none());
+        guard.chord();
+        assert!(matches!(deliver(&mut guard, &config, FA, None),
+            Some(Message::LanguageSync { seq: 2, hkl: FA, .. })));
+    }
+
+    #[test]
+    fn client_relay_supersedes_a_queued_reconnect_announcement() {
+        let config = AppConfig { role: AppRole::Server, ..AppConfig::default() };
+        for apply in [true, false] {
+            let mut guard = LanguageGuard::new_with_hkl(EN);
+            guard.announce();
+            if apply {
+                guard.request(0x0429, FAS, "client".into(), false);
+            }
+            assert!(matches!(guard.packet(0x0429, FAS, "client".into()),
+                Message::LanguageSync { seq: 1, hkl: FAS, .. }));
+            if apply {
+                // The server only has FA. Clients that support FAS must keep it.
+                assert!(deliver(&mut guard, &config, FA, Some(FA)).is_none());
+            }
+            let local = if apply { FA } else { EN };
+            assert!(deliver(&mut guard, &config, local, None).is_none());
+            assert_eq!(guard.next_seq, 2);
         }
     }
 

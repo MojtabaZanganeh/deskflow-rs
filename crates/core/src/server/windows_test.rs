@@ -85,6 +85,7 @@ fn windows_server_handoff_and_reconnect() {
     wait_for(&engine, |s| s.run_state == RunState::Listening);
     let mut stream = peer(&engine, port);
     for cycle in 0..10 {
+        eprintln!("Testing server round trip {cycle}");
         set_cursor_pos(edge - 3, y);
         motion(16, 0);
         let enter = next(&mut stream, &engine);
@@ -104,13 +105,18 @@ fn windows_server_handoff_and_reconnect() {
             4 => engine.send_command(EngineCommand::ReturnToServer),
             5 => {
                 drop(stream);
-                wait_for(&engine, |s| s.peers.is_empty() && s.active_screen == SERVER && !pointer_hidden_for_test());
+                wait_for(&engine, |s| {
+                    s.peers.is_empty() && s.active_screen == SERVER
+                        && !pointer_hidden_for_test() && get_cursor_pos().0 == edge - 4
+                });
                 stream = peer(&engine, port);
                 continue;
             }
             6 => {
                 stream = peer(&engine, port);
-                wait_for(&engine, |s| s.active_screen == SERVER && !pointer_hidden_for_test());
+                wait_for(&engine, |s| {
+                    s.active_screen == SERVER && !pointer_hidden_for_test() && get_cursor_pos().0 == edge - 4
+                });
                 continue;
             }
             _ => {
@@ -121,7 +127,9 @@ fn windows_server_handoff_and_reconnect() {
         assert_eq!(next(&mut stream, &engine), Message::ReleaseAllKeys);
         assert_eq!(next(&mut stream, &engine), Message::ScreenLeave);
         wait_for(&engine, |s| {
-            s.active_screen == SERVER && !pointer_hidden_for_test() && get_cursor_pos().0 <= edge - 4
+            let x = get_cursor_pos().0;
+            let returned = if (2..=4).contains(&cycle) { x == edge - 4 } else { x <= edge - 4 };
+            s.active_screen == SERVER && !pointer_hidden_for_test() && returned
         });
         if cycle == 2 {
             assert!(matches!(next(&mut stream, &engine), Message::SetLanguageSyncMode { language_only: true, .. }));

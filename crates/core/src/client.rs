@@ -6,9 +6,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use deskflow_rs_protocol::codec::{read_magic, write_magic};
-use deskflow_rs_protocol::{
-    read_message, write_message, AppConfig, AppRole, LanguageSyncMode, Message, PROTOCOL_VERSION,
-};
+#[cfg(all(windows, test))]
+use deskflow_rs_protocol::LanguageSyncMode;
+use deskflow_rs_protocol::{read_message, write_message, AppConfig, AppRole, Message, PROTOCOL_VERSION};
 
 use crate::clipboard;
 use crate::transport::{connect, prepare_handshake, PeerWriter, PEER_TIMEOUT};
@@ -313,16 +313,15 @@ fn run_client_session(
                     sync_server_when_on_client,
                     fallback_hotkey_pulse,
                 } => {
-                    config.language_sync_mode = mode;
+                    lang_guard.set_mode_from_settings(config, mode);
                     config.detect_alt_shift_chord = detect_alt_shift_chord;
                     config.sync_os_layout_changes = sync_os_layout_changes;
                     config.sync_server_when_on_client = sync_server_when_on_client;
                     config.fallback_hotkey_pulse = fallback_hotkey_pulse;
-                    lang_guard.reconfigure(mode == LanguageSyncMode::ClientToServer);
                     if let Ok(mut s) = state.lock() {
                         s.push_log(
                             LogLevel::Info,
-                            format!("Language sync mode updated -> {}", mode.label()),
+                            format!("Language options updated. Active mode is {}", config.language_sync_mode.label()),
                         );
                     }
                 }
@@ -527,19 +526,13 @@ fn run_client_session(
                             });
                         }
                     }
-                    if config.language_sync_mode != mode {
-                        config.language_sync_mode = mode;
-                        lang_guard.reconfigure(false);
+                    if lang_guard.set_mode_from_server(config, mode) {
                         if let Ok(mut s) = state.lock() {
                             s.push_log(
                                 LogLevel::Info,
                                 format!("Sync direction mode set by server -> {}", mode.label()),
                             );
                         }
-                    }
-                    // A reconnect also sends this frame when the mode has not changed.
-                    if mode == LanguageSyncMode::ClientToServer {
-                        lang_guard.announce();
                     }
                 }
                 Message::ClipboardText { text, .. } if config.share_clipboard() => {
@@ -621,7 +614,7 @@ fn run_client_session(
                 lang_guard.chord();
             }
         }
-        if let Some(msg) = lang_guard.tick(config, state, true) {
+        if let Some(msg) = lang_guard.tick(config, state) {
             send_msg(&msg);
         }
 
