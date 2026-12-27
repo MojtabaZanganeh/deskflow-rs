@@ -78,7 +78,8 @@ impl ScreenLayout {
     /// it is seamlessly renamed/replaced in place so the very first real client
     /// immediately sits directly adjacent to the server at `(1.0, 0.0)`.
     pub fn ensure_client(&mut self, name: &str, width: i32, height: i32) {
-        if let Some(node) = self.nodes.iter_mut().find(|n| n.name == name) {
+        if let Some(node) = self.nodes.iter_mut().find(|n| !n.is_server && n.name.eq_ignore_ascii_case(name)) {
+            node.name = name.to_owned();
             node.width = width;
             node.height = height;
             return;

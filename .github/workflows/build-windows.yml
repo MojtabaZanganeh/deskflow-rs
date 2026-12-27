@@ -41,10 +41,10 @@ jobs:
       - name: Run unit tests
         run: cargo test --workspace --verbose
 
-      - name: Check cursor handoff on an isolated Windows desktop
+      - name: Check cursor handoff and TCP sessions on an isolated Windows desktop
         if: runner.environment == 'github-hosted'
         timeout-minutes: 2
-        run: cargo test -p deskflow-rs-core --lib windows_cursor_round_trips -- --ignored --nocapture
+        run: cargo test -p deskflow-rs-core --lib windows_ -- --ignored --nocapture --test-threads=1
 
       - name: Build release binaries
         run: cargo build --release --workspace

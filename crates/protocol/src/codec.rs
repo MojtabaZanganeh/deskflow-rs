@@ -66,6 +66,14 @@ pub fn read_magic<R: Read>(reader: &mut R) -> Result<(), CodecError> {
 
 /// Encodes and writes a single framed `Message`.
 pub fn write_message<W: Write>(writer: &mut W, msg: &Message) -> Result<(), CodecError> {
+    writer.write_all(&encode_message(msg)?)?;
+    writer.flush()?;
+    Ok(())
+}
+
+/// Build an entire wire frame before queuing it for a connection's writer.
+/// The queue can then budget the actual encoded length, including JSON escapes.
+pub fn encode_message(msg: &Message) -> Result<Vec<u8>, CodecError> {
     let mut buf = Vec::with_capacity(64);
     buf.extend_from_slice(&[0u8; 4]); // placeholder for length
 
@@ -194,12 +202,12 @@ pub fn write_message<W: Write>(writer: &mut W, msg: &Message) -> Result<(), Code
         return Err(CodecError::FrameTooLarge(body_len));
     }
     buf[0..4].copy_from_slice(&(body_len as u32).to_be_bytes());
-    writer.write_all(&buf)?;
-    writer.flush()?;
-    Ok(())
+    Ok(buf)
 }
 
 /// Reads and decodes a single framed `Message`.
+/// An I/O error, including a timeout, may have consumed a partial frame.
+/// End the session on error instead of trying to parse another length prefix.
 pub fn read_message<R: Read>(reader: &mut R) -> Result<Message, CodecError> {
     let mut len_bytes = [0u8; 4];
     reader.read_exact(&mut len_bytes)?;

@@ -1,9 +1,11 @@
 //! The hook thread owns the hider, its message pump and the ShowCursor counter.
-//! Raw Input supplies server deltas even at a screen boundary. On both PCs
-//! move the 1x1 hider under the pointer and leave the pointer where it exited.
+//! On both PCs keep the pointer at its exit pixel. The server hook eats
+//! movements while the 1x1 hider owns this pixel.
 use std::ptr;
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(test)]
+use std::time::Instant;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture};
@@ -22,30 +24,17 @@ const HIDE_COUNT: i32 = 4;
 const EXIT_X: i32 = 8;
 const EXIT_Y: i32 = 12;
 
-// The previous window may still have a pending WM_SETCURSOR after the popup
-// becomes visible. As in Deskflow's deskLeave, let Windows finish the change.
-// Verify on the hook desktop over consecutive samples before acknowledging
-// the handoff. Only the caller waits. The hook continues collecting raw input.
-unsafe fn confirm_hidden(hwnd: HWND) -> bool {
-    let deadline = Instant::now() + Duration::from_millis(90);
-    let mut consecutive = 0;
-    loop {
+// Let a previous WM_SETCURSOR settle on the secondary screen, as Deskflow
+// does on leave. The timer keeps repairing visibility independently. A late
+// paint must never undo a successful change of input ownership.
+unsafe fn settle_client(hwnd: HWND) {
+    for _ in 0..4 {
         std::thread::sleep(Duration::from_millis(8));
-        match SendMessageW(hwnd, CHECK_HIDDEN, 0, 0) {
-            0 => return false, // local input or the hook stopped
-            1 => consecutive = 0, // the previous cursor was still visible
-            _ => consecutive += 1,
-        }
-        if consecutive == 2 {
-            return true;
-        }
-        if Instant::now() >= deadline {
-            SendMessageW(hwnd, SET_HIDDEN, 0, 0);
-            return false;
+        if SendMessageW(hwnd, CHECK_HIDDEN, 0, 0) != 1 {
+            break;
         }
     }
 }
-
 
 // Like the registered window class, this transparent cursor lives for the
 // lifetime of the process. It also covers Windows resetting it on hit-testing.
@@ -90,7 +79,6 @@ pub(super) fn set_hidden(handle: isize, hidden: bool) -> bool {
     // Wait for the owning thread before sending the next absolute mouse move.
     handle != 0 && unsafe {
         SendMessageW(handle as HWND, SET_HIDDEN, hidden as usize, 0) != 0
-            && (!hidden || confirm_hidden(handle as HWND))
     }
 }
 
@@ -105,12 +93,13 @@ pub(super) fn hide_after_move(handle: isize, x: f32, y: f32) -> bool {
     let x = b.x + pixel(x, b.width);
     let y = b.y + pixel(y, b.height);
     handle != 0 && unsafe {
-        SendMessageW(handle as HWND, HIDE_AFTER_MOVE, x as usize, y as isize) != 0
-            && confirm_hidden(handle as HWND)
+        let ok = SendMessageW(handle as HWND, HIDE_AFTER_MOVE, x as usize, y as isize) != 0;
+        if ok { settle_client(handle as HWND); }
+        ok
     }
 }
 
-unsafe fn pointer_hidden() -> bool {
+pub(super) unsafe fn pointer_hidden() -> bool {
     let mut info: CURSORINFO = std::mem::zeroed();
     info.cbSize = std::mem::size_of::<CURSORINFO>() as u32;
     GetCursorInfo(&mut info) != 0 && (info.flags & CURSOR_SHOWING == 0
@@ -208,8 +197,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             // moving it. Check the actual cursor and hit target, even at rest.
             if moved || WindowFromPoint(POINT { x: pos.0, y: pos.1 }) != hwnd {
                 if !cover(hwnd, pos) {
-                    restore(hwnd);
-                    return 0;
+                    // Keep the timer armed and retry on the next tick.
+                    return 1;
                 }
             } else if !pointer_hidden() {
                 SetCursor(blank_cursor());
@@ -219,9 +208,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             return 1;
         }
         WM_DISPLAYCHANGE if hidden => {
-            if !server || !cover(hwnd, get_cursor_pos()) {
-                restore(hwnd);
-            }
+            if server { cover(hwnd, get_cursor_pos()); } else { restore(hwnd); }
         }
         WM_DESTROY => restore(hwnd),
         _ => {}
@@ -233,7 +220,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 mod tests {
     use super::*;
     use crate::win_input::{ensure_dpi_aware, set_cursor_pos, start_hooks, HookHandle, InjectAction, InputInjector};
-    use std::sync::{atomic::AtomicBool, mpsc, Arc};
+    use std::sync::mpsc;
 
     fn wait_for(check: impl Fn() -> bool) {
         let start = Instant::now();
@@ -297,7 +284,7 @@ mod tests {
             ((b.x + px, b.y + py), (norm(px, b.width), norm(py, b.height)))
         };
         let (tx, rx) = mpsc::channel();
-        let mut client = start_hooks(HookMode::ClientPassive, tx.clone(), Arc::new(AtomicBool::new(false)));
+        let mut client = start_hooks(HookMode::ClientPassive, tx.clone());
         let (mut input, _) = InputInjector::new();
         for i in 0..12 {
             let (entry, (norm_x, norm_y)) = edge(i);
@@ -339,7 +326,7 @@ mod tests {
         client.stop();
         wait_for(|| !hidden());
 
-        let server = start_hooks(HookMode::Server, tx, Arc::new(AtomicBool::new(false)));
+        let server = start_hooks(HookMode::Server, tx);
         for i in 0..12 {
             let (exit, _) = edge(i);
             set_cursor_pos(exit.0, exit.1);

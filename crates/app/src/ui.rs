@@ -94,12 +94,35 @@ pub struct DeskflowApp {
     local_ips: Vec<String>,
 }
 
+fn connection_status(
+    snap: &EngineSnapshot,
+    restarting: bool,
+    language_only: bool,
+) -> (&'static str, egui::Color32, bool) {
+    if restarting {
+        return ("Restarting", Palette::AMBER, true);
+    }
+    if snap.is_paused && snap.run_state.is_active() {
+        return ("Paused", Palette::AMBER, false);
+    }
+    match snap.run_state {
+        RunState::Listening if snap.peers.is_empty() => ("Waiting for client", Palette::AMBER, true),
+        RunState::Listening if language_only => ("Mouse off", Palette::AMBER, false),
+        RunState::Listening | RunState::Connected => ("Connected", Palette::EMERALD, true),
+        RunState::Connecting | RunState::Reconnecting | RunState::Starting => {
+            (snap.run_state.label(), Palette::AMBER, true)
+        }
+        RunState::Error => ("Error", Palette::ROSE, false),
+        RunState::Stopped => ("Offline", Palette::TEXT_MUTED, false),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn compact_server_fits_with_a_connected_peer() {
+    fn compact_server_fits_while_waiting_and_connected() {
         let config = AppConfig {
             role: AppRole::Server,
             auto_start_engine: false,
@@ -109,7 +132,7 @@ mod tests {
         let mut app = DeskflowApp::new(config, TrayHandle::disconnected());
         app.local_ips = vec!["192.168.100.100".to_owned()];
         app.service_status = ServiceStatus::Running;
-        let snap = EngineSnapshot {
+        let connected = EngineSnapshot {
             run_state: RunState::Listening,
             peers: vec![deskflow_rs_core::PeerInfo {
                 name: "CLIENT".into(), addr: "192.168.100.101".into(),
@@ -118,6 +141,11 @@ mod tests {
             }],
             ..Default::default()
         };
+        let waiting = EngineSnapshot { run_state: RunState::Listening, ..Default::default() };
+        assert_eq!(connection_status(&waiting, false, true).0, "Waiting for client");
+        assert_eq!(connection_status(&connected, false, true).0, "Mouse off");
+        assert_eq!(connection_status(&connected, false, false).0, "Connected");
+        assert_eq!(connection_status(&connected, true, false).0, "Restarting");
         let size = DeskflowApp::compact_size_for_role(AppRole::Server);
         let mut measurements = Vec::new();
         for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
@@ -125,24 +153,26 @@ mod tests {
             crate::theme::apply_theme(&ctx);
             for language_only in [false, true] {
                 app.config.language_only = language_only;
-                let mut input = egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
-                    ..Default::default()
-                };
-                input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
-                let _ = ctx.run(input, |ctx| {
-                    let scroll = app.render_compact(ctx, &snap, 0.0);
-                    let content = scroll.content_size.y;
-                    let height = scroll.inner_rect.height();
-                    measurements.push((scale, language_only, content, height - content));
-                });
+                for snap in [&waiting, &connected] {
+                    let mut input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                        ..Default::default()
+                    };
+                    input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+                    let _ = ctx.run(input, |ctx| {
+                        let scroll = app.render_compact(ctx, snap, 0.0);
+                        let content = scroll.content_size.y;
+                        let height = scroll.inner_rect.height();
+                        measurements.push((scale, language_only, snap.peers.len(), content, height - content));
+                    });
+                }
             }
         }
         // The panel already supplies a 16 pt bottom margin. Leave at most
         // one extra line of spacing for rounding across Windows scale factors.
         assert!(
-            measurements.iter().all(|&(_, _, _, gap)| (0.0..=10.0).contains(&gap)),
-            "Compact server (scale, language_only, content height, remaining space): {measurements:?}"
+            measurements.iter().all(|&(_, _, _, _, gap)| (0.0..=10.0).contains(&gap)),
+            "Compact server (scale, language_only, peers, content height, remaining space): {measurements:?}"
         );
     }
 }
@@ -412,7 +442,10 @@ impl DeskflowApp {
     }
 
     fn apply_language_config(&mut self, ctx: &egui::Context, label: &str) {
-        let _ = self.config.save_to(&self.active_config_path());
+        if let Err(err) = self.config.save_to(&self.active_config_path()) {
+            self.save_toast = Some((format!("Save failed: {err}"), ctx.input(|i| i.time) + 3.0));
+            return;
+        }
         if !self.service_running() {
             self.engine.send_command(EngineCommand::UpdateLanguageConfig {
                 mode: self.config.language_sync_mode,
@@ -625,19 +658,8 @@ impl DeskflowApp {
         let running = self.is_active_running(snap);
         let restarting = self.restarting_until.is_some();
 
-        let (state_label, state_color, is_pulsing) = if restarting {
-            ("Restarting", Palette::AMBER, true)
-        } else if snap.is_paused && snap.run_state.is_active() {
-            ("Paused", Palette::AMBER, false)
-        } else {
-            let color = match snap.run_state {
-                RunState::Connected | RunState::Listening => Palette::EMERALD,
-                RunState::Connecting | RunState::Reconnecting | RunState::Starting => Palette::AMBER,
-                RunState::Error => Palette::ROSE,
-                RunState::Stopped => Palette::TEXT_MUTED,
-            };
-            (snap.run_state.label(), color, snap.run_state.is_active())
-        };
+        let (state_label, state_color, is_pulsing) =
+            connection_status(snap, restarting, self.config.language_only);
 
         egui::CentralPanel::default()
             .frame(
@@ -874,7 +896,7 @@ impl DeskflowApp {
                                     }
                                     ui.label(RichText::new("Share mouse & keyboard")
                                         .size(12.0).color(Palette::TEXT_PRIMARY));
-                                    if !enabled {
+                                    if self.config.language_only {
                                         compact_badge(ui, "Language only", Palette::AMBER);
                                     }
                                 });
@@ -1021,19 +1043,8 @@ impl DeskflowApp {
         ui.add_space(18.0);
 
         // Live status mini-card
-        let (state_label, state_color, is_pulsing) = if self.restarting_until.is_some() {
-            ("Restarting", Palette::AMBER, true)
-        } else if snap.is_paused && snap.run_state.is_active() {
-            ("Paused", Palette::AMBER, false)
-        } else {
-            let color = match snap.run_state {
-                RunState::Connected | RunState::Listening => Palette::EMERALD,
-                RunState::Connecting | RunState::Reconnecting | RunState::Starting => Palette::AMBER,
-                RunState::Error => Palette::ROSE,
-                RunState::Stopped => Palette::TEXT_MUTED,
-            };
-            (snap.run_state.label(), color, snap.run_state.is_active())
-        };
+        let (state_label, state_color, is_pulsing) =
+            connection_status(snap, self.restarting_until.is_some(), self.config.language_only);
         Frame::new()
             .fill(Palette::BG_CARD)
             .corner_radius(CornerRadius::same(12))
@@ -1747,7 +1758,7 @@ impl DeskflowApp {
             if setting_toggle_row_changed(
                 ui,
                 "Also sync taskbar / Win+Space switches",
-                "Poll the foreground window HKL every 120 ms with 400 ms echo suppression.",
+                "Sync verified foreground layout changes, including taskbar and Win+Space.",
                 &mut self.config.sync_os_layout_changes,
             ) {
                 let ctx = ui.ctx().clone();
@@ -1756,7 +1767,7 @@ impl DeskflowApp {
             if setting_toggle_row_changed(
                 ui,
                 "Sync server layout when cursor is on client",
-                "Switch the server PC immediately when pressing Alt+Shift while controlling a client.",
+                "Apply layout changes from the active client to the server in bidirectional mode.",
                 &mut self.config.sync_server_when_on_client,
             ) {
                 let ctx = ui.ctx().clone();

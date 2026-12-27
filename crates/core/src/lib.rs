@@ -5,6 +5,7 @@ pub mod language;
 pub mod server;
 pub mod service_ctl;
 pub mod startup;
+mod transport;
 pub mod updater;
 pub mod win_input;
 
@@ -184,10 +185,13 @@ impl EngineHandle {
         if self.is_running() {
             self.send_command(EngineCommand::SetLanguage(lang_id));
         } else {
-            let _ = language::apply_language_id(lang_id, false);
+            let ok = language::apply_language_id(lang_id, false);
+            let actual = language::get_active_lang_id();
             if let Ok(mut snap) = self.state.lock() {
-                snap.local_active_lang = lang_id;
-                snap.record_language_event("Local", lang_id, true);
+                if actual != 0 {
+                    snap.local_active_lang = actual;
+                }
+                snap.record_language_event("Local", lang_id, ok);
             }
         }
     }

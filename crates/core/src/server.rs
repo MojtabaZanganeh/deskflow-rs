@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::io;
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
@@ -9,16 +9,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use deskflow_rs_protocol::codec::{read_magic, write_magic};
 use deskflow_rs_protocol::{
-    read_message, write_message, AppConfig, LanguageSyncMode, Message, ScreenLayout,
+    read_message, write_message, AppConfig, AppRole, LanguageSyncMode, Message, ScreenLayout,
     PROTOCOL_VERSION,
 };
 
 use crate::clipboard;
+use crate::transport::{prepare_handshake, PeerWriter, HEARTBEAT, PEER_TIMEOUT};
 use crate::events::{EngineCommand, EngineSnapshot, LogLevel, PeerInfo, RunState};
-use crate::language::{
-    self, apply_language_hkl, apply_language_id, get_active_hkl, get_active_lang_id,
-    get_installed_languages, layout_short_code, next_language_id, next_variant_hkl, LanguageGuard,
-};
+use crate::language::{self, accept_sequence, get_active_hkl, layout_short_code, sends, LanguageGuard};
 use crate::win_input::{
     held_shift_keys, input_desktop_name, start_hooks,
     virtual_screen_bounds, HookHandle, HookMode, InjectAction, InputInjector, RawInputEvent,
@@ -33,22 +31,18 @@ struct ConnectedClient {
     active_lang: u16,
     installed_langs: Vec<u16>,
     rtt_ms: Option<u64>,
-    writer: Arc<Mutex<TcpStream>>,
+    last_ack: Instant,
+    last_language_seq: u64,
+    writer: Arc<PeerWriter>,
 }
 
 impl ConnectedClient {
     fn send(&self, msg: &Message) -> bool {
-        if let Ok(mut w) = self.writer.lock() {
-            write_message(&mut *w, msg).is_ok()
-        } else {
-            false
-        }
+        self.writer.send(msg)
     }
 
     fn shutdown(&self) {
-        if let Ok(w) = self.writer.lock() {
-            let _ = w.shutdown(Shutdown::Both);
-        }
+        self.writer.shutdown();
     }
 }
 
@@ -67,6 +61,9 @@ fn refresh_server_bounds(
 }
 
 mod pointer;
+mod routing;
+#[cfg(all(windows, test))]
+mod windows_test;
 use pointer::{edges_at, hook_pixel, RemotePointer};
 
 enum ClientEvent {
@@ -78,7 +75,7 @@ enum ClientEvent {
         height: i32,
         installed_langs: Vec<u16>,
         active_lang: u16,
-        writer: Arc<Mutex<TcpStream>>,
+        writer: Arc<PeerWriter>,
     },
     Message {
         id: u64,
@@ -93,14 +90,6 @@ struct ActiveRemote {
     client_id: u64,
     client_name: String,
     pointer: RemotePointer,
-}
-
-fn restore_server_pointer(hooks: &HookHandle, injector: &mut InputInjector, (x, y): (i32, i32)) {
-    if !hooks.return_at(x, y) {
-        injector.send(InjectAction::SetCursorPos { x, y });
-        injector.flush();
-    }
-    injector.send(InjectAction::ReleaseServerStuckMods);
 }
 
 fn now_ms() -> u64 {
@@ -157,22 +146,15 @@ pub fn run_server(
     }
 
     let (raw_tx, raw_rx) = mpsc::channel::<RawInputEvent>();
-    let capturing = Arc::new(AtomicBool::new(false));
-    let mut hooks = start_hooks(HookMode::Server, raw_tx.clone(), Arc::clone(&capturing));
-    // Dedicated clean worker thread attached to the REAL active input desktop (Default / Winlogon)
-    // so hiding/restoring the Server cursor and releasing stuck Ctrl/Alt work in Service Mode!
-    let (mut srv_injector, _) = InputInjector::new();
+    let mut router = routing::InputRouter::new(raw_tx);
 
-    let (client_tx, client_rx) = mpsc::channel::<ClientEvent>();
+    let (client_tx, client_rx) = mpsc::sync_channel::<ClientEvent>(128);
     let mut next_client_id: u64 = 1;
     let mut clients: HashMap<u64, ConnectedClient> = HashMap::new();
-    let mut active_remote: Option<ActiveRemote> = None;
     let mut paused = false;
     let mut mouse_speed = config.client_mouse_speed.clamp(0.25, 3.0);
 
     let mut lang_guard = LanguageGuard::new_with_hkl(get_active_hkl());
-    let mut pending_alt_shift_at: Option<Instant> = None;
-    let mut last_lang_poll = Instant::now();
     let mut last_keepalive = Instant::now();
     let mut last_clip_poll = Instant::now();
     let mut last_clip_seq = clipboard::sequence_number();
@@ -180,12 +162,10 @@ pub fn run_server(
     let mut clip_msg_seq: u64 = 1;
     let mut clip_file_rx = clipboard::FileReceiver::new();
     let mut clip_session = Arc::new(());
-    let mut current_desktop = input_desktop_name();
     let mut last_desktop_poll = Instant::now();
     let mut pending_sent_count: u64 = 0;
     let mut last_stats_flush = Instant::now();
     let mut first_raw: Option<RawInputEvent> = None;
-    let mut returning_locally = false;
 
     while !stop_flag.load(Ordering::SeqCst) {
         // Resolution and monitor positions can change without a desktop switch.
@@ -210,8 +190,6 @@ pub fn run_server(
         loop {
             match listener.accept() {
                 Ok((stream, addr)) => {
-                    let _ = stream.set_nodelay(true);
-                    let _ = stream.set_nonblocking(false);
                     let id = next_client_id;
                     next_client_id += 1;
                     let tx = client_tx.clone();
@@ -251,6 +229,9 @@ pub fn run_server(
                 EngineCommand::UpdateLayout(new_layout) => {
                     layout = new_layout;
                     layout.ensure_server(&config.screen_name, bounds.width, bounds.height);
+                    for client in clients.values() {
+                        layout.ensure_client(&client.name, client.width, client.height);
+                    }
                     log(&state, LogLevel::Info, "Screen layout updated.");
                 }
                 EngineCommand::SetLanguageOnly(enabled) => {
@@ -264,15 +245,7 @@ pub fn run_server(
                     last_clip_seq = clipboard::sequence_number();
                     last_clip_hash = 0;
                     if enabled {
-                        if let Some(remote) = active_remote.take() {
-                            hooks.set_capturing(false);
-                            srv_injector.send(InjectAction::ReleaseServerStuckMods);
-                            if let Some(c) = clients.get(&remote.client_id) {
-                                c.send(&Message::ReleaseAllKeys);
-                                c.send(&Message::ScreenLeave);
-                            }
-                            set_active_screen(&state, &config.screen_name, &clients, None);
-                        }
+                        router.leave(None, bounds, &config, &clients, &state);
                     }
                     for c in clients.values() {
                         c.send(&Message::SetLanguageSyncMode {
@@ -287,17 +260,7 @@ pub fn run_server(
                     });
                 }
                 EngineCommand::ReturnToServer => {
-                    if let Some(remote) = active_remote.take() {
-                        let back = remote.pointer.forced_return(bounds, config.edge_deadzone_px);
-                        restore_server_pointer(&hooks, &mut srv_injector, back);
-                        returning_locally = raw_tx.send(RawInputEvent::LocalReturnComplete).is_ok();
-                        if let Some(c) = clients.get(&remote.client_id) {
-                            c.send(&Message::ReleaseAllKeys);
-                            c.send(&Message::ScreenLeave);
-                        }
-                        set_active_screen(&state, &config.screen_name, &clients, None);
-                        log(&state, LogLevel::Info, "Returned control to server.");
-                    }
+                    router.leave(None, bounds, &config, &clients, &state);
                 }
                 EngineCommand::SetMouseSpeed(speed) => {
                     mouse_speed = speed.clamp(0.25, 3.0);
@@ -314,7 +277,7 @@ pub fn run_server(
                     config.sync_os_layout_changes = sync_os_layout_changes;
                     config.sync_server_when_on_client = sync_server_when_on_client;
                     config.fallback_hotkey_pulse = fallback_hotkey_pulse;
-                    pending_alt_shift_at = None;
+                    lang_guard.reconfigure(sends(mode, AppRole::Server));
                     // Propagate direction mode to all connected Clients immediately so changing it
                     // on the Server always enforces the exact same mode on both PCs!
                     let mode_msg = Message::SetLanguageSyncMode { mode, language_only: config.language_only };
@@ -329,14 +292,8 @@ pub fn run_server(
                 }
                 EngineCommand::TogglePause => {
                     paused = !paused;
-                    if paused && active_remote.is_some() {
-                        if let Some(remote) = active_remote.take() {
-                            if let Some(c) = clients.get(&remote.client_id) {
-                                c.send(&Message::ReleaseAllKeys);
-                                c.send(&Message::ScreenLeave);
-                            }
-                        }
-                        hooks.set_capturing(false);
+                    if paused {
+                        router.leave(None, bounds, &config, &clients, &state);
                     }
                     if let Ok(mut s) = state.lock() {
                         s.is_paused = paused;
@@ -351,45 +308,17 @@ pub fn run_server(
                     }
                 }
                 EngineCommand::SetLanguage(lang_id) => {
-                    let ok = apply_language_id(lang_id, config.fallback_hotkey_pulse);
-                    let hkl = get_active_hkl();
-                    let seq = lang_guard.next_local_seq(lang_id);
-                    let msg = Message::LanguageSync {
-                        lang_id,
-                        hkl,
-                        seq,
-                        source: config.screen_name.clone(),
-                    };
-                    broadcast_lang(&clients, &msg, None, &state, lang_id, &config.screen_name, ok);
+                    lang_guard.request(lang_id, 0, config.screen_name.clone(), true);
                 }
                 EngineCommand::CycleLanguage => {
-                    let installed = get_installed_languages();
-                    if let Some(next_lang) = next_language_id(&installed, get_active_lang_id()) {
-                        let ok = apply_language_id(next_lang, config.fallback_hotkey_pulse);
-                        let hkl = get_active_hkl();
-                        let seq = lang_guard.next_local_seq(next_lang);
-                        let msg = Message::LanguageSync {
-                            lang_id: next_lang,
-                            hkl,
-                            seq,
-                            source: config.screen_name.clone(),
-                        };
-                        broadcast_lang(
-                            &clients,
-                            &msg,
-                            None,
-                            &state,
-                            next_lang,
-                            &config.screen_name,
-                            ok,
-                        );
-                    }
+                    lang_guard.cycle(&state, config.screen_name.clone(), true);
                 }
             }
         }
 
         // 3. Process client network events
-        while let Ok(ev) = client_rx.try_recv() {
+        // Always give the input queue and timers a turn during a file transfer.
+        for ev in client_rx.try_iter().take(64) {
             match ev {
                 ClientEvent::Connected {
                     id,
@@ -401,22 +330,23 @@ pub fn run_server(
                     active_lang,
                     writer,
                 } => {
-                    layout.ensure_client(&name, width, height);
-                    // Evict any stale/half-open prior connection with the same screen name so we
-                    // never route ScreenEnter/mouse moves into a dead zombie socket after client reboot!
+                    // Handshakes run concurrently. An older one may finish after a reconnect.
                     let stale_ids: Vec<u64> = clients
                         .iter()
                         .filter(|(_, c)| c.name.eq_ignore_ascii_case(&name))
                         .map(|(&cid, _)| cid)
                         .collect();
+                    if stale_ids.iter().any(|&old_id| old_id > id) {
+                        writer.shutdown();
+                        continue;
+                    }
+                    layout.ensure_client(&name, width, height);
                     for old_id in stale_ids {
                         if let Some(old) = clients.remove(&old_id) {
                             old.shutdown();
                         }
-                        if active_remote.as_ref().is_some_and(|r| r.client_id == old_id) {
-                            active_remote = None;
-                            hooks.set_capturing(false);
-                            srv_injector.send(InjectAction::ReleaseServerStuckMods);
+                        if router.active.as_ref().is_some_and(|r| r.client_id == old_id) {
+                            router.leave(None, bounds, &config, &clients, &state);
                         }
                     }
                     clients.insert(
@@ -429,6 +359,8 @@ pub fn run_server(
                             active_lang,
                             installed_langs,
                             rtt_ms: None,
+                            last_ack: Instant::now(),
+                            last_language_seq: 0,
                             writer,
                         },
                     );
@@ -451,26 +383,16 @@ pub fn run_server(
                             language_only: config.language_only,
                         });
                     }
-                    // Initial language alignment ONLY if Server->Client or Bidirectional
-                    if matches!(
-                        config.language_sync_mode,
-                        LanguageSyncMode::Bidirectional | LanguageSyncMode::ServerToClient
-                    ) {
-                        let srv_hkl = get_active_hkl();
-                        let srv_lang = (srv_hkl & 0xFFFF) as u16;
-                        let seq = lang_guard.next_local_seq_hkl(srv_hkl);
-                        if let Some(c) = clients.get(&id) {
-                            let _ = c.send(&Message::LanguageSync {
-                                lang_id: srv_lang,
-                                hkl: srv_hkl,
-                                seq,
-                                source: config.screen_name.clone(),
-                            });
-                        }
+                    if sends(config.language_sync_mode, AppRole::Server) {
+                        lang_guard.announce();
                     }
-                    sync_peers_snapshot(&state, &clients, active_remote.as_ref().map(|r| r.client_id));
+                    sync_peers_snapshot(&state, &clients, router.active.as_ref().map(|r| r.client_id));
                 }
                 ClientEvent::Message { id, msg } => {
+                    // A new connection for this screen can supersede a still-draining reader.
+                    if !clients.contains_key(&id) {
+                        continue;
+                    }
                     if let Ok(mut s) = state.lock() {
                         s.packets_recv += 1;
                     }
@@ -479,94 +401,47 @@ pub fn run_server(
                             let rtt = now_ms().saturating_sub(ts_ms);
                             if let Some(c) = clients.get_mut(&id) {
                                 c.rtt_ms = Some(rtt);
+                                c.last_ack = Instant::now();
                             }
                             sync_peers_snapshot(
                                 &state,
                                 &clients,
-                                active_remote.as_ref().map(|r| r.client_id),
+                                router.active.as_ref().map(|r| r.client_id),
                             );
                         }
-                        Message::LanguageSync {
-                            lang_id,
-                            hkl,
-                            seq,
-                            source,
-                        } => {
-                            if let Some(c) = clients.get_mut(&id) {
-                                c.active_lang = lang_id;
-                            }
-                            let allow_from_client = matches!(
-                                config.language_sync_mode,
-                                LanguageSyncMode::Bidirectional | LanguageSyncMode::ClientToServer
-                            );
-                            if allow_from_client && !lang_guard.is_stale_remote(seq) {
-                                lang_guard.mark_remote_applied_hkl(seq, hkl);
-                                let ok = apply_language_hkl(
-                                    lang_id,
-                                    hkl,
-                                    config.fallback_hotkey_pulse,
-                                );
-                                let actual_hkl = get_active_hkl();
-                                let actual_lang = (actual_hkl & 0xFFFF) as u16;
-                                // Always record the actual resulting HKL so polling never bounces an old layout back
-                                lang_guard.mark_remote_applied_hkl(seq, actual_hkl);
-                                if let Ok(mut s) = state.lock() {
-                                    s.local_active_lang = actual_lang;
-                                    s.record_language_event(source.clone(), lang_id, ok);
-                                    s.push_log(
-                                        if ok { LogLevel::Info } else { LogLevel::Warn },
-                                        format!(
-                                            "Language synced from client '{}' -> {}",
-                                            source,
-                                            layout_short_code(lang_id),
-                                        ),
-                                    );
-                                }
-                                // Relay to any OTHER connected clients only when Server->Client pushing is allowed
-                                if matches!(
-                                    config.language_sync_mode,
-                                    LanguageSyncMode::Bidirectional | LanguageSyncMode::ServerToClient
-                                ) {
-                                    let relay = Message::LanguageSync {
-                                        lang_id,
-                                        hkl,
-                                        seq,
-                                        source,
-                                    };
-                                    for (&cid, client) in &clients {
-                                        if cid != id {
-                                            if client.send(&relay) {
-                                                if let Ok(mut s) = state.lock() {
-                                                    s.packets_sent += 1;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            sync_peers_snapshot(
-                                &state,
-                                &clients,
-                                active_remote.as_ref().map(|r| r.client_id),
-                            );
-                        }
-                        Message::ForceCycleLanguage { seq, source } => {
-                            if matches!(
-                                config.language_sync_mode,
-                                LanguageSyncMode::Bidirectional | LanguageSyncMode::ClientToServer
-                            ) && !lang_guard.is_stale_remote(seq)
+                        Message::LanguageSync { lang_id, hkl, seq, .. } => {
+                            let Some(client) = clients.get_mut(&id) else { continue };
+                            if !sends(config.language_sync_mode, AppRole::Client)
+                                || lang_id == 0
+                                || !accept_sequence(&mut client.last_language_seq, seq)
                             {
-                                let installed = get_installed_languages();
-                                if let Some(next_lang) =
-                                    next_language_id(&installed, get_active_lang_id())
+                                continue;
+                            }
+                            client.active_lang = lang_id;
+                            let source = client.name.clone();
+                            let from_active = router.active.as_ref().is_some_and(|r| r.client_id == id);
+                            if config.language_sync_mode != LanguageSyncMode::Bidirectional
+                                || config.sync_server_when_on_client || !from_active
+                            {
+                                lang_guard.request(lang_id, hkl, source.clone(), false);
+                            }
+                            if config.language_sync_mode == LanguageSyncMode::Bidirectional {
+                                // The server serializes all origins on one outbound sequence. Echo
+                                // the exact layout to the sender too, to order simultaneous edits.
+                                let relay = lang_guard.packet(lang_id, hkl, source);
+                                let sent = clients.values().filter(|c| c.send(&relay)).count();
+                                if let Ok(mut s) = state.lock() {
+                                    s.packets_sent += sent as u64;
+                                }
+                            }
+                            sync_peers_snapshot(&state, &clients, router.active.as_ref().map(|r| r.client_id));
+                        }
+                        Message::ForceCycleLanguage { seq, .. } => {
+                            if let Some(client) = clients.get_mut(&id) {
+                                if sends(config.language_sync_mode, AppRole::Client)
+                                    && accept_sequence(&mut client.last_language_seq, seq)
                                 {
-                                    lang_guard.mark_remote_applied(seq, next_lang);
-                                    let ok =
-                                        apply_language_id(next_lang, config.fallback_hotkey_pulse);
-                                    if let Ok(mut s) = state.lock() {
-                                        s.local_active_lang = get_active_lang_id();
-                                        s.record_language_event(source, next_lang, ok);
-                                    }
+                                    lang_guard.cycle(&state, client.name.clone(), false);
                                 }
                             }
                         }
@@ -578,7 +453,7 @@ pub fn run_server(
                             sync_peers_snapshot(
                                 &state,
                                 &clients,
-                                active_remote.as_ref().map(|r| r.client_id),
+                                router.active.as_ref().map(|r| r.client_id),
                             );
                         }
                         Message::ClipboardText { text, .. } if config.share_clipboard() => {
@@ -618,7 +493,7 @@ pub fn run_server(
                                         format!("Clipboard image synced from client ({} KB)", kb),
                                     );
                                 }
-                                let writers: Vec<Arc<Mutex<TcpStream>>> = clients
+                                let writers: Vec<Arc<PeerWriter>> = clients
                                     .iter()
                                     .filter(|(&cid, _)| cid != id)
                                     .map(|(_, c)| Arc::clone(&c.writer))
@@ -630,11 +505,7 @@ pub fn run_server(
                                     let session = Arc::downgrade(&clip_session);
                                     thread::spawn(move || {
                                         for w in writers {
-                                            if let Ok(mut guard) = w.lock() {
-                                                if session.upgrade().is_some() {
-                                                    let _ = write_message(&mut *guard, &relay);
-                                                }
-                                            }
+                                            w.send_clipboard(&relay, &session);
                                         }
                                     });
                                 }
@@ -711,21 +582,20 @@ pub fn run_server(
                 }
                 ClientEvent::Disconnected { id } => {
                     if let Some(removed) = clients.remove(&id) {
+                        removed.shutdown();
                         log(
                             &state,
                             LogLevel::Warn,
                             format!("Client '{}' disconnected.", removed.name),
                         );
                     }
-                    if active_remote.as_ref().is_some_and(|r| r.client_id == id) {
-                        active_remote = None;
-                        hooks.set_capturing(false);
-                        set_active_screen(&state, &config.screen_name, &clients, None);
+                    if router.active.as_ref().is_some_and(|r| r.client_id == id) {
+                        router.leave(None, bounds, &config, &clients, &state);
                     }
                     sync_peers_snapshot(
                         &state,
                         &clients,
-                        active_remote.as_ref().map(|r| r.client_id),
+                        router.active.as_ref().map(|r| r.client_id),
                     );
                 }
             }
@@ -746,35 +616,18 @@ pub fn run_server(
         };
 
 
-        while let Some(ev) = first_raw.take().or_else(|| raw_rx.try_recv().ok()) {
+        // Bound a batch so sustained high-rate input cannot starve the watchdog,
+        // desktop changes or language observations.
+        for _ in 0..256 {
+            let Some(ev) = first_raw.take().or_else(|| raw_rx.try_recv().ok()) else { break };
             match ev {
                 RawInputEvent::EmergencyReturn => {
-                    if let Some(remote) = active_remote.take() {
-                        let back = remote.pointer.forced_return(bounds, config.edge_deadzone_px);
-                        restore_server_pointer(&hooks, &mut srv_injector, back);
-                        returning_locally = raw_tx.send(RawInputEvent::LocalReturnComplete).is_ok();
-                        if let Some(c) = clients.get(&remote.client_id) {
-                            c.send(&Message::ReleaseAllKeys);
-                            c.send(&Message::ScreenLeave);
-                        }
-                        set_active_screen(&state, &config.screen_name, &clients, None);
-                        log(
-                            &state,
-                            LogLevel::Warn,
-                            "Emergency return (Ctrl+Alt+Esc): back on server.",
-                        );
-                    }
+                    router.leave(None, bounds, &config, &clients, &state);
                 }
                 RawInputEvent::TogglePause => {
                     paused = !paused;
                     if paused {
-                        if let Some(remote) = active_remote.take() {
-                            if let Some(c) = clients.get(&remote.client_id) {
-                                c.send(&Message::ReleaseAllKeys);
-                                c.send(&Message::ScreenLeave);
-                            }
-                        }
-                        hooks.set_capturing(false);
+                        router.leave(None, bounds, &config, &clients, &state);
                     }
                     if let Ok(mut s) = state.lock() {
                         s.is_paused = paused;
@@ -788,287 +641,56 @@ pub fn run_server(
                         );
                     }
                 }
-                RawInputEvent::AltShiftTriggered => {
-                    if config.detect_alt_shift_chord {
-                        if active_remote.is_some() {
-                            // While controlling a Client, only mirror the switch onto the Server
-                            // when mode is Bidirectional (in Server->Client Only, changing language
-                            // on the Client must NOT change the Server!).
-                            if config.language_sync_mode == LanguageSyncMode::Bidirectional
-                                && config.sync_server_when_on_client
-                            {
-                                if let Some(remote) = &active_remote {
-                                    if let Some(c) = clients.get(&remote.client_id) {
-                                        // Only release Alt — NEVER wipe out held Shift (prevents lowercase first char after switching to EN!)
-                                        let _ = c.send(&Message::KeyEvent {
-                                            vk: 0xA4,
-                                            scan: 0x38,
-                                            extended: false,
-                                            pressed: false,
-                                        });
-                                        let _ = c.send(&Message::KeyEvent {
-                                            vk: 0xA5,
-                                            scan: 0x38,
-                                            extended: true,
-                                            pressed: false,
-                                        });
-                                    }
-                                }
-                                let installed = get_installed_languages();
-                                if let Some(next_lang) =
-                                    next_language_id(&installed, get_active_lang_id())
-                                {
-                                    let ok =
-                                        apply_language_id(next_lang, config.fallback_hotkey_pulse);
-                                    let actual_hkl = get_active_hkl();
-                                    let actual_lang = (actual_hkl & 0xFFFF) as u16;
-                                    let seq = lang_guard.next_local_seq_hkl(actual_hkl);
-                                    let msg = Message::LanguageSync {
-                                        lang_id: actual_lang,
-                                        hkl: actual_hkl,
-                                        seq,
-                                        source: config.screen_name.clone(),
-                                    };
-                                    broadcast_lang(
-                                        &clients,
-                                        &msg,
-                                        None,
-                                        &state,
-                                        actual_lang,
-                                        &config.screen_name,
-                                        ok,
-                                    );
-                                    // Re-assert Shift on the active Client if the user is holding it for a capital letter
-                                    if let Some(remote) = &active_remote {
-                                        if let Some(c) = clients.get(&remote.client_id) {
-                                            let (lshift, rshift) = held_shift_keys();
-                                            if lshift {
-                                                let _ = c.send(&Message::KeyEvent {
-                                                    vk: 0xA0,
-                                                    scan: 0x2A,
-                                                    extended: false,
-                                                    pressed: true,
-                                                });
-                                            }
-                                            if rshift {
-                                                let _ = c.send(&Message::KeyEvent {
-                                                    vk: 0xA1,
-                                                    scan: 0x36,
-                                                    extended: false,
-                                                    pressed: true,
-                                                });
-                                            }
-                                        }
-                                    }
-                                    sync_peers_snapshot(
-                                        &state,
-                                        &clients,
-                                        active_remote.as_ref().map(|r| r.client_id),
-                                    );
-                                }
-                            }
-                        } else if matches!(
-                            config.language_sync_mode,
-                            LanguageSyncMode::Bidirectional | LanguageSyncMode::ServerToClient
-                        ) {
-                            pending_alt_shift_at = Some(Instant::now() + Duration::from_millis(65));
-                        }
-                    }
-                }
-                RawInputEvent::CtrlShiftTriggered => {
-                    if config.detect_alt_shift_chord {
-                        if active_remote.is_some() {
-                            // While controlling a Client, only mirror Ctrl+Shift variant switches
-                            // onto the Server when mode is Bidirectional.
-                            if config.language_sync_mode == LanguageSyncMode::Bidirectional
-                                && config.sync_server_when_on_client
-                            {
-                                if let Some(remote) = &active_remote {
-                                    if let Some(c) = clients.get(&remote.client_id) {
-                                        // Only release Ctrl — NEVER wipe out held Shift!
-                                        let _ = c.send(&Message::KeyEvent {
-                                            vk: 0xA2,
-                                            scan: 0x1D,
-                                            extended: false,
-                                            pressed: false,
-                                        });
-                                        let _ = c.send(&Message::KeyEvent {
-                                            vk: 0xA3,
-                                            scan: 0x1D,
-                                            extended: true,
-                                            pressed: false,
-                                        });
-                                    }
-                                }
-                                let installed = get_installed_languages();
-                                let cur_hkl = get_active_hkl();
-                                if let Some(next_hkl) = next_variant_hkl(&installed, cur_hkl) {
-                                    let lang_id = (next_hkl & 0xFFFF) as u16;
-                                    let ok = apply_language_hkl(
-                                        lang_id,
-                                        next_hkl,
-                                        config.fallback_hotkey_pulse,
-                                    );
-                                    let actual_hkl = get_active_hkl();
-                                    let actual_lang = (actual_hkl & 0xFFFF) as u16;
-                                    let seq = lang_guard.next_local_seq_hkl(actual_hkl);
-                                    let msg = Message::LanguageSync {
-                                        lang_id: actual_lang,
-                                        hkl: actual_hkl,
-                                        seq,
-                                        source: config.screen_name.clone(),
-                                    };
-                                    broadcast_lang(
-                                        &clients,
-                                        &msg,
-                                        None,
-                                        &state,
-                                        actual_lang,
-                                        &config.screen_name,
-                                        ok,
-                                    );
-                                    if let Some(remote) = &active_remote {
-                                        if let Some(c) = clients.get(&remote.client_id) {
-                                            let (lshift, rshift) = held_shift_keys();
-                                            if lshift {
-                                                let _ = c.send(&Message::KeyEvent {
-                                                    vk: 0xA0,
-                                                    scan: 0x2A,
-                                                    extended: false,
-                                                    pressed: true,
-                                                });
-                                            }
-                                            if rshift {
-                                                let _ = c.send(&Message::KeyEvent {
-                                                    vk: 0xA1,
-                                                    scan: 0x36,
-                                                    extended: false,
-                                                    pressed: true,
-                                                });
-                                            }
-                                        }
-                                    }
-                                    sync_peers_snapshot(
-                                        &state,
-                                        &clients,
-                                        active_remote.as_ref().map(|r| r.client_id),
-                                    );
-                                }
-                            }
-                        } else if matches!(
-                            config.language_sync_mode,
-                            LanguageSyncMode::Bidirectional | LanguageSyncMode::ServerToClient
-                        ) {
-                            // Cursor is on server: let Windows switch FA <-> FAS, then read & broadcast the new HKL.
-                            pending_alt_shift_at = Some(Instant::now() + Duration::from_millis(65));
-                        }
+                RawInputEvent::AltShiftTriggered | RawInputEvent::CtrlShiftTriggered => {
+                    // While captured, the original keys already go to the client. Only that
+                    // machine knows which layout Windows actually selected after the chord.
+                    if router.active.is_none() && config.detect_alt_shift_chord
+                        && sends(config.language_sync_mode, AppRole::Server)
+                    {
+                        lang_guard.chord();
                     }
                 }
                 RawInputEvent::MouseDelta { dx, dy } => {
-                    let back = active_remote.as_mut().and_then(|remote| {
+                    let back = router.active.as_mut().and_then(|remote| {
                         remote.pointer.advance(dx, dy, mouse_speed, bounds, config.edge_deadzone_px)
                     });
-                    if let Some((x, y)) = back {
-                        // Include the exact exit pixel even if a fast move skipped over it.
-                        flush_move(&mut active_remote, &mut pending_sent_count);
-                        if let Some(remote) = active_remote.take() {
-                            restore_server_pointer(&hooks, &mut srv_injector, (x, y));
-                            if let Some(c) = clients.get(&remote.client_id) {
-                                c.send(&Message::ReleaseAllKeys);
-                                c.send(&Message::ScreenLeave);
-                            }
-                            set_active_screen(&state, &config.screen_name, &clients, None);
-                            log(&state, LogLevel::Info, format!(
-                                "Left client '{}' -> server at ({}, {}).", remote.client_name, x, y
-                            ));
-                        }
+                    if back.is_some() {
+                        router.leave(back, bounds, &config, &clients, &state);
                     }
                 }
-                // Ctrl+Alt+Esc unblocks the mouse in the hook immediately. Ignore
-                // edge samples queued before the return, without a timed cooldown.
-                RawInputEvent::LocalReturnComplete => returning_locally = false,
-                RawInputEvent::MousePosition { .. } if returning_locally => continue,
+                RawInputEvent::LocalReturnComplete => router.returning = false,
                 RawInputEvent::MousePosition { x, y } => {
-                    if !paused && !config.language_only && active_remote.is_none() && !clients.is_empty() {
-                        let (x, y) = hook_pixel(bounds, x, y);
-                        for edge in edges_at(bounds, x, y) {
-                            let matched_node = layout
-                                .neighbor_matching(&config.screen_name, edge, |n| {
-                                    clients.values().any(|c| c.name == n.name)
-                                })
-                                .map(|n| n.name.clone());
-
-                            if let Some(target_name) = matched_node {
-                                if let Some((&cid, client)) =
-                                    clients.iter().find(|(_, c)| c.name == target_name)
-                                {
-                                    let pointer = RemotePointer::enter(
-                                        edge, bounds, x, y, client.width, client.height,
-                                    );
-                                    let (entry_x, entry_y) = pointer.coords();
-                                    // Start collecting motion before querying the layout or
-                                    // writing to TCP, so quick sweeps keep their inward deltas.
-                                    if !hooks.set_capturing(true) {
-                                        log(&state, LogLevel::Warn, "Could not capture server pointer. Keeping control local.");
-                                        break;
-                                    }
-                                    let srv_lang = if matches!(
-                                        config.language_sync_mode,
-                                        LanguageSyncMode::Bidirectional
-                                            | LanguageSyncMode::ServerToClient
-                                    ) {
-                                        get_active_lang_id()
-                                    } else {
-                                        0
-                                    };
-                                    if !client.send(&Message::ScreenEnter {
-                                        norm_x: entry_x,
-                                        norm_y: entry_y,
-                                        active_lang: srv_lang,
-                                    }) {
-                                        hooks.return_at(x, y);
-                                        break;
-                                    }
-                                    srv_injector.send(InjectAction::ReleaseServerStuckMods);
-                                    // Preserve held Shift keys across screen transitions
-                                    let (lshift, rshift) = held_shift_keys();
-                                    if lshift {
-                                        let _ = client.send(&Message::KeyEvent {
-                                            vk: 0xA0,
-                                            scan: 0x2A,
-                                            extended: false,
-                                            pressed: true,
-                                        });
-                                    }
-                                    if rshift {
-                                        let _ = client.send(&Message::KeyEvent {
-                                            vk: 0xA1,
-                                            scan: 0x36,
-                                            extended: false,
-                                            pressed: true,
-                                        });
-                                    }
-
-                                    active_remote = Some(ActiveRemote {
-                                        client_id: cid,
-                                        client_name: client.name.clone(),
-                                        pointer,
-                                    });
-                                    set_active_screen(&state, &target_name, &clients, Some(cid));
-                                    log(
-                                        &state,
-                                        LogLevel::Info,
-                                        format!("Entered client '{}' via {} edge at ({}, {}).", target_name, edge.label(), x, y),
-                                    );
-                                    break;
-                                }
-                            }
+                    if paused || config.language_only || router.returning || router.active.is_some() || clients.is_empty() {
+                        continue;
+                    }
+                    let (x, y) = hook_pixel(bounds, x, y);
+                    for edge in edges_at(bounds, x, y) {
+                        let Some(node) = layout.neighbor_matching(&config.screen_name, edge, |n| {
+                            clients.values().any(|c| c.name.eq_ignore_ascii_case(&n.name))
+                        }) else { continue };
+                        let Some((&client_id, client)) = clients.iter()
+                            .find(|(_, c)| c.name.eq_ignore_ascii_case(&node.name)) else { continue };
+                        let remote = ActiveRemote {
+                            client_id,
+                            client_name: client.name.clone(),
+                            pointer: RemotePointer::enter(edge, bounds, x, y, client.width, client.height),
+                        };
+                        let lang = if sends(config.language_sync_mode, AppRole::Server) {
+                            lang_guard.active_lang()
+                        } else { 0 };
+                        if router.enter(remote, &clients, lang, &state, bounds, config.edge_deadzone_px) {
+                            log(&state, LogLevel::Info, format!(
+                                "Entered client '{}' via {} edge at ({x}, {y}).", client.name, edge.label()
+                            ));
+                        } else {
+                            log(&state, LogLevel::Warn, "Could not capture server pointer. Keeping control local.");
                         }
+                        break;
                     }
                 }
                 RawInputEvent::MouseButton { button, pressed } => {
-                    flush_move(&mut active_remote, &mut pending_sent_count);
-                    if let Some(remote) = &active_remote {
+                    flush_move(&mut router.active, &mut pending_sent_count);
+                    if let Some(remote) = &router.active {
                         if let Some(c) = clients.get(&remote.client_id) {
                             if c.send(&Message::MouseButton { button, pressed }) {
                                 pending_sent_count += 1;
@@ -1077,8 +699,8 @@ pub fn run_server(
                     }
                 }
                 RawInputEvent::MouseWheel { dx, dy } => {
-                    flush_move(&mut active_remote, &mut pending_sent_count);
-                    if let Some(remote) = &active_remote {
+                    flush_move(&mut router.active, &mut pending_sent_count);
+                    if let Some(remote) = &router.active {
                         if let Some(c) = clients.get(&remote.client_id) {
                             if c.send(&Message::MouseWheel { dx, dy }) {
                                 pending_sent_count += 1;
@@ -1092,8 +714,8 @@ pub fn run_server(
                     extended,
                     pressed,
                 } => {
-                    flush_move(&mut active_remote, &mut pending_sent_count);
-                    if let Some(remote) = &active_remote {
+                    flush_move(&mut router.active, &mut pending_sent_count);
+                    if let Some(remote) = &router.active {
                         if let Some(c) = clients.get(&remote.client_id) {
                             if c.send(&Message::KeyEvent {
                                 vk,
@@ -1108,7 +730,7 @@ pub fn run_server(
                 }
             }
         }
-        flush_move(&mut active_remote, &mut pending_sent_count);
+        flush_move(&mut router.active, &mut pending_sent_count);
 
         if pending_sent_count > 0 && last_stats_flush.elapsed() >= Duration::from_millis(50) {
             if let Ok(mut s) = state.lock() {
@@ -1118,67 +740,13 @@ pub fn run_server(
             last_stats_flush = Instant::now();
         }
 
-        // 5. Deferred Alt+Shift read & broadcast (gives Windows ~65ms to finish toggling HKL)
-        if let Some(due) = pending_alt_shift_at {
-            if Instant::now() >= due {
-                pending_alt_shift_at = None;
-                let new_hkl = get_active_hkl();
-                let new_lang = (new_hkl & 0xFFFF) as u16;
-                let seq = lang_guard.next_local_seq_hkl(new_hkl);
-                let msg = Message::LanguageSync {
-                    lang_id: new_lang,
-                    hkl: new_hkl,
-                    seq,
-                    source: config.screen_name.clone(),
-                };
-                broadcast_lang(
-                    &clients,
-                    &msg,
-                    None,
-                    &state,
-                    new_lang,
-                    &config.screen_name,
-                    true,
-                );
-                sync_peers_snapshot(
-                    &state,
-                    &clients,
-                    active_remote.as_ref().map(|r| r.client_id),
-                );
-            }
-        }
-
-        // 6. Poll foreground layout changes (handles taskbar / Win+Space / Ctrl+Shift switches too)
-        if config.sync_os_layout_changes && last_lang_poll.elapsed() >= Duration::from_millis(120) {
-            last_lang_poll = Instant::now();
-            let current_hkl = get_active_hkl();
-            let current = (current_hkl & 0xFFFF) as u16;
+        // Poll and verify language changes without blocking pointer delivery.
+        let watch_os = router.active.is_none()
+            || config.language_sync_mode != LanguageSyncMode::Bidirectional;
+        if let Some(msg) = lang_guard.tick(&config, &state, watch_os) {
+            let sent = clients.values().filter(|c| c.send(&msg)).count();
             if let Ok(mut s) = state.lock() {
-                s.local_active_lang = current;
-            }
-            if matches!(
-                config.language_sync_mode,
-                LanguageSyncMode::Bidirectional | LanguageSyncMode::ServerToClient
-            ) && !lang_guard.is_suppressed()
-                && current_hkl != lang_guard.last_known_hkl
-                && pending_alt_shift_at.is_none()
-            {
-                let seq = lang_guard.next_local_seq_hkl(current_hkl);
-                let msg = Message::LanguageSync {
-                    lang_id: current,
-                    hkl: current_hkl,
-                    seq,
-                    source: config.screen_name.clone(),
-                };
-                broadcast_lang(
-                    &clients,
-                    &msg,
-                    None,
-                    &state,
-                    current,
-                    &config.screen_name,
-                    true,
-                );
+                s.packets_sent += sent as u64;
             }
         }
 
@@ -1218,16 +786,12 @@ pub fn run_server(
                                         seq: clip_msg_seq,
                                     };
                                     clip_msg_seq += 1;
-                                    let writers: Vec<Arc<Mutex<TcpStream>>> =
+                                    let writers: Vec<Arc<PeerWriter>> =
                                         clients.values().map(|c| Arc::clone(&c.writer)).collect();
                                     let session = Arc::downgrade(&clip_session);
                                     thread::spawn(move || {
                                         for w in writers {
-                                            if let Ok(mut guard) = w.lock() {
-                                                if session.upgrade().is_some() {
-                                                    let _ = write_message(&mut *guard, &msg);
-                                                }
-                                            }
+                                            w.send_clipboard(&msg, &session);
                                         }
                                     });
                                     if let Ok(mut s) = state.lock() {
@@ -1247,17 +811,13 @@ pub fn run_server(
                                     let transfer_id =
                                         now_ms().wrapping_shl(16) ^ clip_msg_seq;
                                     clip_msg_seq += 1;
-                                    let writers: Vec<Arc<Mutex<TcpStream>>> =
+                                    let writers: Vec<Arc<PeerWriter>> =
                                         clients.values().map(|c| Arc::clone(&c.writer)).collect();
                                     let session = Arc::downgrade(&clip_session);
                                     clipboard::stream_files_async(paths, transfer_id, move |msg| {
                                         let mut any_ok = false;
                                         for w in &writers {
-                                            if let Ok(mut guard) = w.lock() {
-                                                if session.upgrade().is_some() && write_message(&mut *guard, msg).is_ok() {
-                                                    any_ok = true;
-                                                }
-                                            }
+                                            any_ok |= w.send_clipboard(msg, &session);
                                         }
                                         any_ok
                                     });
@@ -1279,83 +839,55 @@ pub fn run_server(
             }
         }
 
-        // 8. Periodic keep-alive ping (evict dead/half-open client sockets immediately on write error)
-        if last_keepalive.elapsed() >= Duration::from_secs(2) {
+        // A successful local TCP write does not mean the client is still processing input.
+        if last_keepalive.elapsed() >= HEARTBEAT {
             last_keepalive = Instant::now();
             let ping = Message::KeepAlive { ts_ms: now_ms() };
             let mut dead_ids: Vec<u64> = Vec::new();
             for (&cid, client) in &clients {
-                if !client.send(&ping) {
+                if client.last_ack.elapsed() >= PEER_TIMEOUT || !client.send(&ping) {
                     dead_ids.push(cid);
                 }
             }
             if !dead_ids.is_empty() {
                 for dead_id in dead_ids {
                     if let Some(removed) = clients.remove(&dead_id) {
+                        removed.shutdown();
                         log(
                             &state,
                             LogLevel::Warn,
-                            format!("Client '{}' dropped (keep-alive write failed).", removed.name),
+                            format!("Client '{}' dropped (keep-alive expired or send failed).", removed.name),
                         );
                     }
-                    if active_remote.as_ref().is_some_and(|r| r.client_id == dead_id) {
-                        active_remote = None;
-                        hooks.set_capturing(false);
-                        srv_injector.send(InjectAction::ReleaseServerStuckMods);
-                        set_active_screen(&state, &config.screen_name, &clients, None);
+                    if router.active.as_ref().is_some_and(|r| r.client_id == dead_id) {
+                        router.leave(None, bounds, &config, &clients, &state);
                     }
                 }
                 sync_peers_snapshot(
                     &state,
                     &clients,
-                    active_remote.as_ref().map(|r| r.client_id),
+                    router.active.as_ref().map(|r| r.client_id),
                 );
             }
         }
 
-        // 9. Seamlessly re-attach hooks when Windows switches desktop (Winlogon <-> Default / UAC)
         if last_desktop_poll.elapsed() >= Duration::from_millis(100) {
             last_desktop_poll = Instant::now();
-            let active_desk = input_desktop_name();
-            if !active_desk.is_empty() && active_desk != current_desktop {
-                current_desktop = active_desk.clone();
-                let was_capturing = capturing.load(Ordering::SeqCst);
-                hooks.stop();
-                hooks = start_hooks(HookMode::Server, raw_tx.clone(), Arc::clone(&capturing));
-                let _ = srv_injector.reattach();
-                if was_capturing && !hooks.set_capturing(true) {
-                    if let Some(remote) = active_remote.take() {
-                        if let Some(c) = clients.get(&remote.client_id) {
-                            c.send(&Message::ReleaseAllKeys);
-                            c.send(&Message::ScreenLeave);
-                        }
-                        set_active_screen(&state, &config.screen_name, &clients, None);
-                    }
-                }
-                log(
-                    &state,
-                    LogLevel::Info,
-                    format!("Switched input desktop -> '{}'", active_desk),
-                );
+            if !router.refresh_desktop(&state) {
+                router.leave(None, bounds, &config, &clients, &state);
             }
         }
 
-        // Event-driven wait: wakes in <0.1ms on any Raw Input mouse/keyboard event (no 15.6ms sleep lag!)
         if let Ok(ev) = raw_rx.recv_timeout(Duration::from_millis(4)) {
             first_raw = Some(ev);
         }
     }
 
-    // Clean shutdown: release held keys and send immediate TCP FIN so clients reconnect right away!
+    router.leave(None, bounds, &config, &clients, &state);
     for client in clients.values() {
-        if active_remote.as_ref().is_some_and(|r| r.client_name == client.name) {
-            let _ = client.send(&Message::ReleaseAllKeys);
-        }
         client.shutdown();
     }
-    clients.clear();
-    hooks.set_capturing(false);
-    hooks.stop();
+    drop(router);
     log(&state, LogLevel::Info, "Server stopped.");
 }
 
@@ -1367,11 +899,10 @@ fn handle_client_connection(
     srv_w: i32,
     srv_h: i32,
     language_only: bool,
-    tx: mpsc::Sender<ClientEvent>,
+    tx: mpsc::SyncSender<ClientEvent>,
     stop_flag: Arc<AtomicBool>,
 ) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    if read_magic(&mut stream).is_err() {
+    if prepare_handshake(&stream).is_err() || read_magic(&mut stream).is_err() {
         return;
     }
 
@@ -1390,6 +921,9 @@ fn handle_client_connection(
             active_lang,
         } => {
             if (version >> 8) != (PROTOCOL_VERSION >> 8) {
+                if write_magic(&mut stream).is_err() {
+                    return;
+                }
                 let _ = write_message(
                     &mut stream,
                     &Message::HelloAck {
@@ -1437,13 +971,12 @@ fn handle_client_connection(
         return;
     }
 
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-    let writer = match stream.try_clone() {
-        Ok(w) => Arc::new(Mutex::new(w)),
+    let writer = match PeerWriter::start(&stream) {
+        Ok(w) => w,
         Err(_) => return,
     };
 
-    let _ = tx.send(ClientEvent::Connected {
+    if tx.send(ClientEvent::Connected {
         id,
         name: client_name,
         addr,
@@ -1452,7 +985,9 @@ fn handle_client_connection(
         installed_langs,
         active_lang,
         writer,
-    });
+    }).is_err() {
+        return;
+    }
 
     while !stop_flag.load(Ordering::SeqCst) {
         match read_message(&mut stream) {
@@ -1461,58 +996,11 @@ fn handle_client_connection(
                     break;
                 }
             }
-            Err(deskflow_rs_protocol::CodecError::Io(ref e))
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) =>
-            {
-                continue;
-            }
             Err(_) => break,
         }
     }
 
     let _ = tx.send(ClientEvent::Disconnected { id });
-}
-
-fn broadcast_lang(
-    clients: &HashMap<u64, ConnectedClient>,
-    msg: &Message,
-    exclude_id: Option<u64>,
-    state: &Arc<Mutex<EngineSnapshot>>,
-    lang_id: u16,
-    source: &str,
-    applied_ok: bool,
-) {
-    let mut sent = 0u64;
-    for (&cid, client) in clients {
-        if exclude_id == Some(cid) {
-            continue;
-        }
-        if client.send(msg) {
-            sent += 1;
-        }
-    }
-    if let Ok(mut s) = state.lock() {
-        s.local_active_lang = get_active_lang_id();
-        s.packets_sent += sent;
-        s.record_language_event(source.to_string(), lang_id, applied_ok);
-        s.push_log(
-            if applied_ok {
-                LogLevel::Info
-            } else {
-                LogLevel::Warn
-            },
-            format!(
-                "Language broadcast [{}] -> {} (0x{:04X}) to {} client(s)",
-                source,
-                layout_short_code(lang_id),
-                lang_id,
-                sent
-            ),
-        );
-    }
 }
 
 fn sync_peers_snapshot(

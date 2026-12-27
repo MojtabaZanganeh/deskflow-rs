@@ -1,4 +1,7 @@
-use std::time::{Duration, Instant};
+mod sync;
+
+pub use sync::LanguageGuard;
+pub(crate) use sync::{accept_sequence, sends};
 
 use crate::events::LanguageInfo;
 
@@ -208,87 +211,42 @@ impl AltShiftTracker {
     }
 }
 
-/// Prevents echo/ping-pong loops when applying remote language switches.
 #[derive(Debug)]
-pub struct LanguageGuard {
-    suppress_until: Instant,
-    next_seq: u64,
-    last_remote_seq: u64,
-    pub last_known_lang: u16,
-    pub last_known_hkl: u64,
+struct Sample {
+    active: u64,
+    target: Option<u64>,
+    desktop: String,
 }
 
-impl LanguageGuard {
-    pub fn new(initial_lang: u16) -> Self {
-        Self {
-            suppress_until: Instant::now(),
-            next_seq: 1,
-            last_remote_seq: 0,
-            last_known_lang: initial_lang,
-            last_known_hkl: initial_lang as u64,
-        }
+// HKLs are process-sized handles. Match their Windows layout bits even when a
+// 32-bit peer zero-extends a dynamic HKL and a 64-bit peer sign-extends it.
+fn resolve_layout(installed: &[LanguageInfo], active: u64, lang: u16, hint: u64) -> Option<u64> {
+    if lang == 0 {
+        return None;
     }
-
-    pub fn new_with_hkl(initial_hkl: u64) -> Self {
-        Self {
-            suppress_until: Instant::now(),
-            next_seq: 1,
-            last_remote_seq: 0,
-            last_known_lang: (initial_hkl & 0xFFFF) as u16,
-            last_known_hkl: initial_hkl,
-        }
+    if hint == 0 && active as u16 == lang {
+        return Some(active);
     }
-
-    /// Allocates the next monotonic sequence number for an outgoing local switch.
-    pub fn next_local_seq(&mut self, new_lang: u16) -> u64 {
-        self.last_known_lang = new_lang;
-        let seq = self.next_seq;
-        self.next_seq += 1;
-        seq
-    }
-
-    pub fn next_local_seq_hkl(&mut self, new_hkl: u64) -> u64 {
-        self.last_known_hkl = new_hkl;
-        self.last_known_lang = (new_hkl & 0xFFFF) as u16;
-        let seq = self.next_seq;
-        self.next_seq += 1;
-        seq
-    }
-
-    /// Returns `true` if a watcher/poll change should be suppressed because we
-    /// just applied a remote switch.
-    pub fn is_suppressed(&self) -> bool {
-        Instant::now() < self.suppress_until
-    }
-
-    /// Marks that we are applying a remote switch so polling won't bounce it back.
-    pub fn mark_remote_applied(&mut self, seq: u64, lang_id: u16) {
-        if seq > self.last_remote_seq {
-            self.last_remote_seq = seq;
-        }
-        if seq >= self.next_seq {
-            self.next_seq = seq + 1;
-        }
-        self.last_known_lang = lang_id;
-        self.suppress_until = Instant::now() + Duration::from_millis(750);
-    }
-
-    pub fn mark_remote_applied_hkl(&mut self, seq: u64, hkl: u64) {
-        if seq > self.last_remote_seq {
-            self.last_remote_seq = seq;
-        }
-        if seq >= self.next_seq {
-            self.next_seq = seq + 1;
-        }
-        self.last_known_hkl = hkl;
-        self.last_known_lang = (hkl & 0xFFFF) as u16;
-        self.suppress_until = Instant::now() + Duration::from_millis(750);
-    }
-
-    /// Returns `true` if `seq` looks like a duplicate/stale remote packet.
-    pub fn is_stale_remote(&self, seq: u64) -> bool {
-        seq != 0 && seq == self.last_remote_seq && self.is_suppressed()
-    }
+    let variant = |hkl: u64| (hkl >> 16) as u16 != hkl as u16;
+    installed.iter()
+        .filter(|l| l.lang_id & 0x03ff == lang & 0x03ff)
+        .min_by_key(|l| {
+            // Dynamic high words can differ across PCs. Prefer the same kind of
+            // variant deterministically, never cycle relative to the current HKL.
+            let rank = if hint != 0 && l.hkl as u32 == hint as u32 && l.lang_id == lang {
+                0
+            } else if l.lang_id == lang && hint != 0 && variant(l.hkl) == variant(hint) {
+                1
+            } else if l.lang_id == lang {
+                2
+            } else if l.hkl == active {
+                3
+            } else {
+                4
+            };
+            (rank, l.hkl as u32)
+        })
+        .map(|l| l.hkl)
 }
 
 /// Computes the next primary language ID in the installed layout list after `current`.
@@ -343,34 +301,30 @@ pub fn next_variant_hkl(installed: &[LanguageInfo], current_hkl: u64) -> Option<
 #[cfg(windows)]
 mod platform {
     use std::ptr;
-    use std::sync::mpsc::{self, Sender};
+    use std::sync::mpsc::{self, Receiver, Sender};
     use std::sync::Mutex;
     use std::thread;
     use std::time::Duration;
 
-    use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        ActivateKeyboardLayout, GetAsyncKeyState, GetKeyboardLayout, GetKeyboardLayoutList,
-        SendInput, HKL, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_LMENU,
-        VK_LSHIFT,
+        GetAsyncKeyState, GetKeyboardLayout, GetKeyboardLayoutList, SendInput, HKL, INPUT, INPUT_0,
+        INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_LMENU, VK_LSHIFT,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, PostMessageW,
-        GUITHREADINFO, WM_INPUTLANGCHANGEREQUEST,
+        GetDesktopWindow, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId,
+        PostMessageW, GUITHREADINFO, WM_INPUTLANGCHANGEREQUEST,
     };
 
+    use super::{resolve_layout, Sample};
     use crate::events::LanguageInfo;
     use crate::win_input::{
-        attach_current_thread_keep_handle, attach_input_desktop, close_desktop_handle,
-        input_desktop_name,
+        attach_current_thread_keep_handle, close_desktop_handle, input_desktop_name,
     };
 
-    const INPUTLANGCHANGE_SYSCHARSET: usize = 1;
-
     enum LangReq {
-        ActiveHkl(Sender<u64>),
+        Observe(Option<(u16, u64)>, Sender<Sample>),
         Installed(Sender<Vec<LanguageInfo>>),
-        Stop,
+        Apply { observed: u64, target: u64, pulse: bool },
     }
 
     struct LangWorker {
@@ -380,78 +334,83 @@ mod platform {
 
     static LANG_WORKER: Mutex<Option<LangWorker>> = Mutex::new(None);
 
-    /// Runs `GetForegroundWindow` / `GetKeyboardLayout` on a persistent clean thread attached to
-    /// the REAL active input desktop (`Default` or `Winlogon`) so Service Mode never reads a stale
-    /// `0x0409` layout from `winsta0\Winlogon`!
-    fn with_lang_worker<T>(make: impl FnOnce(Sender<T>) -> LangReq, fallback: T) -> T {
-        let active_desk = input_desktop_name();
-        let (tx, rx) = mpsc::channel::<T>();
-        let req = make(tx);
-
-        let mut guard = match LANG_WORKER.lock() {
-            Ok(g) => g,
-            Err(_) => return fallback,
-        };
-
-        let need_respawn = match &*guard {
-            Some(w) => !active_desk.is_empty() && w.desktop != active_desk,
-            None => true,
-        };
-        if need_respawn {
-            if let Some(old) = guard.take() {
-                let _ = old.tx.send(LangReq::Stop);
-            }
-            let (req_tx, req_rx) = mpsc::channel::<LangReq>();
-            let (ready_tx, ready_rx) = mpsc::channel::<String>();
-            let spawned = thread::Builder::new()
-                .name("deskflow-rs-lang".to_string())
-                .spawn(move || {
-                    let (hdesk, attach) = attach_current_thread_keep_handle();
-                    let _ = ready_tx.send(attach.desktop_name);
-                    while let Ok(item) = req_rx.recv() {
-                        match item {
-                            LangReq::ActiveHkl(reply) => {
-                                let _ = reply.send(get_active_hkl_raw());
-                            }
-                            LangReq::Installed(reply) => {
-                                let _ = reply.send(get_installed_languages_raw());
-                            }
-                            LangReq::Stop => break,
-                        }
+    // A service thread can outlive the desktop it was started on. Never query its own
+    // layout, and never cache a failed attachment. Closing the sender retires the worker.
+    fn run_worker(rx: Receiver<LangReq>, desktop: String) {
+        let (handle, attach) = attach_current_thread_keep_handle();
+        if attach.attached && attach.desktop_name == desktop {
+            for req in rx {
+                if input_desktop_name() != desktop {
+                    break;
+                }
+                match req {
+                    LangReq::Observe(requested, reply) => {
+                        let active = get_active_hkl_raw();
+                        let target = requested.and_then(|(lang, hint)| {
+                            resolve_layout(&get_installed_languages_raw(), active, lang, hint)
+                        });
+                        let _ = reply.send(Sample { active, target, desktop: desktop.clone() });
                     }
-                    close_desktop_handle(hdesk);
-                });
-            if spawned.is_ok() {
-                let desk = ready_rx.recv_timeout(Duration::from_millis(500)).unwrap_or_default();
-                *guard = Some(LangWorker {
-                    tx: req_tx,
-                    desktop: desk,
-                });
+                    LangReq::Installed(reply) => {
+                        let _ = reply.send(get_installed_languages_raw());
+                    }
+                    LangReq::Apply { observed, target, pulse } => {
+                        request_layout_raw(observed, target, pulse);
+                    }
+                }
             }
         }
+        close_desktop_handle(handle);
+    }
 
-        if let Some(w) = &*guard {
-            if w.tx.send(req).is_ok() {
-                drop(guard);
-                return rx.recv_timeout(Duration::from_millis(400)).unwrap_or(fallback);
-            } else {
-                // Worker exited unexpectedly; clear so next call respawns
-                *guard = None;
-            }
+    fn dispatch(req: LangReq, expected_desktop: Option<&str>) -> bool {
+        let desktop = input_desktop_name();
+        if desktop.is_empty() || expected_desktop.is_some_and(|d| d != desktop) {
+            return false;
         }
-        fallback
+        let Ok(mut worker) = LANG_WORKER.lock() else { return false };
+        if worker.as_ref().is_none_or(|w| w.desktop != desktop) {
+            let (tx, rx) = mpsc::channel();
+            let name = desktop.clone();
+            if thread::Builder::new()
+                .name("deskflow-rs-lang".to_string())
+                .spawn(move || run_worker(rx, name))
+                .is_err()
+            {
+                return false;
+            }
+            *worker = Some(LangWorker { tx, desktop });
+        }
+        if worker.as_ref().is_some_and(|w| w.tx.send(req).is_ok()) {
+            true
+        } else {
+            *worker = None;
+            false
+        }
+    }
+
+    pub(super) fn sample(requested: Option<(u16, u64)>) -> Option<Receiver<Sample>> {
+        let (tx, rx) = mpsc::channel();
+        dispatch(LangReq::Observe(requested, tx), None).then_some(rx)
+    }
+
+    pub(super) fn request_layout(sample: &Sample, target: u64, pulse: bool) {
+        dispatch(
+            LangReq::Apply { observed: sample.active, target, pulse },
+            Some(&sample.desktop),
+        );
     }
 
     fn get_installed_languages_raw() -> Vec<LanguageInfo> {
         unsafe {
             let count = GetKeyboardLayoutList(0, ptr::null_mut());
             if count <= 0 {
-                return vec![LanguageInfo::from_lang_id(0x0409)];
+                return Vec::new();
             }
             let mut hkls: Vec<HKL> = vec![ptr::null_mut(); count as usize];
             let actual = GetKeyboardLayoutList(count, hkls.as_mut_ptr());
             if actual <= 0 {
-                return vec![LanguageInfo::from_lang_id(0x0409)];
+                return Vec::new();
             }
             hkls.truncate(actual as usize);
 
@@ -468,200 +427,105 @@ mod platform {
                     out.push(info);
                 }
             }
-            if out.is_empty() {
-                out.push(LanguageInfo::from_lang_id(0x0409));
-            }
             out
         }
     }
 
+    // Like Deskflow's pollActiveGroup, use the foreground thread, with the desktop
+    // thread as a fallback. A zero thread id would read this worker's own layout.
     fn get_active_hkl_raw() -> u64 {
         unsafe {
             let fg = GetForegroundWindow();
-            let thread_id = if !fg.is_null() {
-                GetWindowThreadProcessId(fg, ptr::null_mut())
-            } else {
-                0
-            };
-            let hkl = GetKeyboardLayout(thread_id);
-            hkl as usize as u64
+            // Focus is temporarily absent during app and desktop transitions.
+            if fg.is_null() {
+                return 0;
+            }
+            let tid = GetWindowThreadProcessId(fg, ptr::null_mut());
+            if tid != 0 {
+                let hkl = GetKeyboardLayout(tid);
+                if !hkl.is_null() {
+                    return hkl as usize as u64;
+                }
+            }
+            let tid = GetWindowThreadProcessId(GetDesktopWindow(), ptr::null_mut());
+            if tid == 0 { 0 } else { GetKeyboardLayout(tid) as usize as u64 }
         }
     }
 
-    /// Returns all keyboard layouts currently loaded in Windows (attached to active desktop).
     pub fn get_installed_languages() -> Vec<LanguageInfo> {
-        with_lang_worker(LangReq::Installed, vec![LanguageInfo::from_lang_id(0x0409)])
-    }
-
-    /// Returns the active HKL of the foreground window on the active input desktop.
-    pub fn get_active_hkl() -> u64 {
-        with_lang_worker(LangReq::ActiveHkl, 0x0409_0409)
-    }
-
-    /// Returns the active Windows LANGID (low 16 bits of the foreground window's HKL).
-    pub fn get_active_lang_id() -> u16 {
-        (get_active_hkl() & 0xFFFF) as u16
-    }
-
-    /// Applies `lang_id` / optional full `hkl` (for same-language layout variants switched via `Ctrl+Shift`)
-    /// to the active foreground window on the REAL active input desktop.
-    pub fn apply_language_hkl(lang_id: u16, hkl_hint: u64, fallback_pulse: bool) -> bool {
-        let handle = thread::Builder::new()
-            .name("deskflow-rs-lang-apply".to_string())
-            .spawn(move || {
-                attach_input_desktop();
-                apply_language_hkl_raw(lang_id, hkl_hint, fallback_pulse)
-            });
-        match handle {
-            Ok(h) => h.join().unwrap_or(false),
-            Err(_) => apply_language_hkl_raw(lang_id, hkl_hint, fallback_pulse),
+        let (tx, rx) = mpsc::channel();
+        if !dispatch(LangReq::Installed(tx), None) {
+            return Vec::new();
         }
+        rx.recv_timeout(Duration::from_millis(200)).unwrap_or_default()
+    }
+
+    pub fn get_active_hkl() -> u64 {
+        sample(None)
+            .and_then(|rx| rx.recv_timeout(Duration::from_millis(200)).ok())
+            .map_or(0, |s| s.active)
+    }
+
+    pub fn get_active_lang_id() -> u16 {
+        get_active_hkl() as u16
+    }
+
+    // This synchronous entry point is only for callers outside the input loops.
+    pub fn apply_language_hkl(lang_id: u16, hint: u64, fallback_pulse: bool) -> bool {
+        for attempt in 0..=3 {
+            let Some(layout) = sample(Some((lang_id, hint)))
+                .and_then(|rx| rx.recv_timeout(Duration::from_millis(200)).ok())
+            else { return false };
+            let Some(target) = layout.target else { return false };
+            if layout.active == target {
+                return true;
+            }
+            if attempt < 3 {
+                request_layout(&layout, target, fallback_pulse && attempt == 2);
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+        false
     }
 
     pub fn apply_language_id(lang_id: u16, fallback_pulse: bool) -> bool {
         apply_language_hkl(lang_id, 0, fallback_pulse)
     }
 
-    fn apply_language_hkl_raw(lang_id: u16, hkl_hint: u64, fallback_pulse: bool) -> bool {
-        let active_hkl_now = get_active_hkl_raw();
-        let active_now = (active_hkl_now & 0xFFFF) as u16;
-        let same_primary = (active_now & 0x03FF) == (lang_id & 0x03FF);
-
-        // Fast path: already on the exact target HKL (or language if no HKL hint)
-        if hkl_hint != 0 {
-            if active_hkl_now == hkl_hint {
-                return true;
-            }
-        } else if same_primary {
-            return true;
-        }
-
-        let installed = get_installed_languages_raw();
-        let target_hkl_val = if hkl_hint != 0 {
-            installed
-                .iter()
-                .find(|l| l.hkl == hkl_hint)
-                .or_else(|| {
-                    installed.iter().find(|l| {
-                        (l.hkl & 0xFFFF_0000) == (hkl_hint & 0xFFFF_0000)
-                            && (l.lang_id & 0x03FF) == (lang_id & 0x03FF)
-                    })
-                })
-                // If Windows assigned a different dynamic high-word HKL on the peer PC for the
-                // same primary language (e.g. FA -> FAS), switch to the other variant!
-                .or_else(|| {
-                    if same_primary {
-                        installed.iter().find(|l| {
-                            l.hkl != active_hkl_now && (l.lang_id & 0x03FF) == (lang_id & 0x03FF)
-                        })
-                    } else {
-                        None
-                    }
-                })
-                .or_else(|| installed.iter().find(|l| l.lang_id == lang_id))
-                .or_else(|| {
-                    installed
-                        .iter()
-                        .find(|l| (l.lang_id & 0x03FF) == (lang_id & 0x03FF))
-                })
-                .map(|l| l.hkl)
-        } else {
-            installed
-                .iter()
-                .find(|l| l.lang_id == lang_id)
-                .or_else(|| {
-                    installed
-                        .iter()
-                        .find(|l| (l.lang_id & 0x03FF) == (lang_id & 0x03FF))
-                })
-                .map(|l| l.hkl)
-        };
-
-        let Some(hkl_val) = target_hkl_val else {
-            return false;
-        };
-        if active_hkl_now == hkl_val {
-            return true;
-        }
-        let target_hkl: HKL = hkl_val as usize as HKL;
-
+    fn request_layout_raw(observed: u64, target: u64, pulse: bool) {
         unsafe {
-            let fg: HWND = GetForegroundWindow();
-            let fg_thread = if !fg.is_null() {
-                GetWindowThreadProcessId(fg, ptr::null_mut())
-            } else {
-                0
-            };
-
-            let mut focused: HWND = ptr::null_mut();
-            let mut gti = GUITHREADINFO {
-                cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
-                flags: 0,
-                hwndActive: ptr::null_mut(),
-                hwndFocus: ptr::null_mut(),
-                hwndCapture: ptr::null_mut(),
-                hwndMenuOwner: ptr::null_mut(),
-                hwndMoveSize: ptr::null_mut(),
-                hwndCaret: ptr::null_mut(),
-                rcCaret: windows_sys::Win32::Foundation::RECT {
-                    left: 0,
-                    top: 0,
-                    right: 0,
-                    bottom: 0,
-                },
-            };
-            if fg_thread != 0 && GetGUIThreadInfo(fg_thread, &mut gti) != 0 {
-                focused = gti.hwndFocus;
+            let fg = GetForegroundWindow();
+            if fg.is_null() || observed == 0 || observed == target || get_active_hkl_raw() != observed {
+                return;
             }
-
-            if !focused.is_null() {
-                PostMessageW(
-                    focused,
-                    WM_INPUTLANGCHANGEREQUEST,
-                    INPUTLANGCHANGE_SYSCHARSET,
-                    target_hkl as isize,
-                );
-            }
-            if !fg.is_null() && fg != focused {
-                PostMessageW(
-                    fg,
-                    WM_INPUTLANGCHANGEREQUEST,
-                    INPUTLANGCHANGE_SYSCHARSET,
-                    target_hkl as isize,
-                );
-            }
-
-            ActivateKeyboardLayout(target_hkl, 0);
-        }
-
-        let matched = |cur: u64| -> bool {
-            if hkl_hint != 0 {
-                cur == hkl_val
-            } else {
-                (((cur & 0xFFFF) as u16) & 0x03FF) == (lang_id & 0x03FF)
-            }
-        };
-
-        thread::sleep(Duration::from_millis(95));
-        if matched(get_active_hkl_raw()) {
-            return true;
-        }
-
-        if fallback_pulse {
-            for _ in 0..installed.len().min(6) {
-                if same_primary && hkl_hint != 0 {
+            if pulse {
+                // Never release a modifier the user is holding. A retry will use an
+                // absolute WM_INPUTLANGCHANGEREQUEST if the fallback can't run safely.
+                if [0x10, 0x11, 0x12, 0x5B, 0x5C].iter().any(|&vk| GetAsyncKeyState(vk) < 0) {
+                    return;
+                }
+                if observed & 0x03ff == target & 0x03ff {
                     send_ctrl_shift_pulse();
                 } else {
                     send_alt_shift_pulse();
                 }
-                thread::sleep(Duration::from_millis(95));
-                if matched(get_active_hkl_raw()) {
-                    return true;
-                }
+                return;
+            }
+            let tid = GetWindowThreadProcessId(fg, ptr::null_mut());
+            let mut info: GUITHREADINFO = std::mem::zeroed();
+            info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+            let focus = if tid != 0 && GetGUIThreadInfo(tid, &mut info) != 0 {
+                info.hwndFocus
+            } else {
+                ptr::null_mut()
+            };
+            // Post the absolute layout to the same window thread we observe. Activating
+            // the worker's own HKL would neither change nor verify the foreground app.
+            PostMessageW(fg, WM_INPUTLANGCHANGEREQUEST, 1, target as isize);
+            if !focus.is_null() && focus != fg {
+                PostMessageW(focus, WM_INPUTLANGCHANGEREQUEST, 1, target as isize);
             }
         }
-
-        false
     }
 
     /// Sends a synthetic `Left Ctrl + Left Shift` press/release pair via `SendInput`,
@@ -755,7 +619,21 @@ mod platform {
 
 #[cfg(not(windows))]
 mod platform {
+    use super::Sample;
     use crate::events::LanguageInfo;
+    use std::sync::mpsc::{self, Receiver};
+
+    pub(super) fn sample(requested: Option<(u16, u64)>) -> Option<Receiver<Sample>> {
+        let (tx, rx) = mpsc::channel();
+        let active = get_active_hkl();
+        let target = requested.and_then(|(lang, hint)| {
+            super::resolve_layout(&get_installed_languages(), active, lang, hint)
+        });
+        tx.send(Sample { active, target, desktop: String::new() }).ok()?;
+        Some(rx)
+    }
+
+    pub(super) fn request_layout(_: &Sample, _: u64, _: bool) {}
 
     pub fn get_installed_languages() -> Vec<LanguageInfo> {
         vec![

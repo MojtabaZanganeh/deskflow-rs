@@ -5,12 +5,74 @@ mod topology_ui;
 mod tray;
 mod ui;
 
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use deskflow_rs_core::{service_ctl, startup, EngineCommand, EngineHandle, ServiceIpcCmd};
-use deskflow_rs_protocol::AppConfig;
+use deskflow_rs_protocol::{AppConfig, AppRole};
 use tray::{TrayHandle, WINDOW_TITLE};
 use ui::DeskflowApp;
+
+/// Keep the last complete save while a writer is still replacing the file. Comparing
+/// contents also catches rapid successive saves with the same modification time.
+fn read_config_change(bytes: Vec<u8>, last_valid: &mut Vec<u8>) -> Option<AppConfig> {
+    if bytes == *last_valid {
+        return None;
+    }
+    let config = serde_json::from_slice(&bytes).ok()?;
+    *last_valid = bytes;
+    Some(config)
+}
+
+/// None requires a new engine. An empty command list leaves the session untouched.
+fn live_updates(old: &AppConfig, new: &AppConfig) -> Option<Vec<EngineCommand>> {
+    let restart = old.role != new.role
+        || old.port != new.port
+        || old.screen_name != new.screen_name
+        || old.clipboard_sync != new.clipboard_sync
+        || match new.role {
+            AppRole::Server => {
+                old.bind_addr != new.bind_addr
+                    || old.edge_deadzone_px != new.edge_deadzone_px
+                    || old.edge_switch_delay_ms != new.edge_switch_delay_ms
+            }
+            AppRole::Client => {
+                old.server_addr != new.server_addr
+                    || old.auto_reconnect != new.auto_reconnect
+                    || old.reconnect_interval_ms != new.reconnect_interval_ms
+            }
+        };
+    if restart {
+        return None;
+    }
+
+    let mut updates = Vec::new();
+    if new.role == AppRole::Server {
+        if old.language_only != new.language_only {
+            updates.push(EngineCommand::SetLanguageOnly(new.language_only));
+        }
+        if old.client_mouse_speed != new.client_mouse_speed {
+            updates.push(EngineCommand::SetMouseSpeed(new.client_mouse_speed));
+        }
+        if old.layout.nodes != new.layout.nodes {
+            updates.push(EngineCommand::UpdateLayout(new.layout.clone()));
+        }
+    }
+    if old.language_sync_mode != new.language_sync_mode
+        || old.detect_alt_shift_chord != new.detect_alt_shift_chord
+        || old.sync_os_layout_changes != new.sync_os_layout_changes
+        || old.sync_server_when_on_client != new.sync_server_when_on_client
+        || old.fallback_hotkey_pulse != new.fallback_hotkey_pulse
+    {
+        updates.push(EngineCommand::UpdateLanguageConfig {
+            mode: new.language_sync_mode,
+            detect_alt_shift_chord: new.detect_alt_shift_chord,
+            sync_os_layout_changes: new.sync_os_layout_changes,
+            sync_server_when_on_client: new.sync_server_when_on_client,
+            fallback_hotkey_pulse: new.fallback_hotkey_pulse,
+        });
+    }
+    Some(updates)
+}
 
 /// Headless always-on background engine launched by `deskflow-rs-service.exe` inside the
 /// active console session (works on pre-login Winlogon, Lock Screen, UAC, and Default desktop).
@@ -23,53 +85,36 @@ fn run_service_agent() {
     let status_tmp = status_path.with_extension("json.tmp");
     let cmd_path = AppConfig::shared_cmd_path();
 
-    let read_mtime = || -> Option<SystemTime> {
-        std::fs::metadata(&cfg_path)
-            .and_then(|m| m.modified())
-            .ok()
-    };
-
     // Ensure shared config exists with sane defaults (migrate from user config if needed)
     if !cfg_path.exists() {
         let fallback = AppConfig::load_from(&AppConfig::user_path());
         let _ = fallback.save_to(&cfg_path);
     }
 
-    let mut last_mtime = read_mtime();
-    let mut config = AppConfig::load_from(&cfg_path);
+    let mut last_valid = Vec::new();
+    let mut config: Option<AppConfig> = None;
     let mut engine = EngineHandle::new();
-    let mut desired_running = config.auto_start_engine;
-    if desired_running {
-        engine.start(config.clone());
-    }
+    // The first valid config supplies the startup preference unless the GUI has
+    // already requested a start or stop. Subsequent saves preserve that choice.
+    let mut desired_running = None;
 
     let mut last_status_write = Instant::now() - Duration::from_secs(1);
 
     loop {
-        std::thread::sleep(Duration::from_millis(250));
+        let mut start_requested = false;
 
         // 1. Process commands posted by the GUI (no UAC prompts needed!)
         if let Ok(raw_cmd) = std::fs::read_to_string(&cmd_path) {
             let _ = std::fs::remove_file(&cmd_path);
             if let Ok(cmd) = serde_json::from_str::<ServiceIpcCmd>(&raw_cmd) {
                 match cmd {
-                    ServiceIpcCmd::Start => {
-                        config = AppConfig::load_from(&cfg_path);
-                        last_mtime = read_mtime();
-                        desired_running = true;
-                        engine.start(config.clone());
+                    ServiceIpcCmd::Start | ServiceIpcCmd::Restart => {
+                        desired_running = Some(true);
+                        start_requested = true;
                     }
                     ServiceIpcCmd::Stop => {
-                        desired_running = false;
+                        desired_running = Some(false);
                         engine.stop();
-                    }
-                    ServiceIpcCmd::Restart => {
-                        config = AppConfig::load_from(&cfg_path);
-                        last_mtime = read_mtime();
-                        desired_running = true;
-                        engine.stop();
-                        std::thread::sleep(Duration::from_millis(250));
-                        engine.start(config.clone());
                     }
                     ServiceIpcCmd::TogglePause => {
                         engine.send_command(EngineCommand::TogglePause);
@@ -90,54 +135,26 @@ fn run_service_agent() {
             }
         }
 
-        // 2. Hot-reload shared config changes immediately when saved by the GUI
-        let now_mtime = read_mtime();
-        if now_mtime != last_mtime {
-            last_mtime = now_mtime;
-            let new_cfg = AppConfig::load_from(&cfg_path);
-            let core_same = new_cfg.role == config.role
-                && new_cfg.bind_addr == config.bind_addr
-                && new_cfg.server_addr == config.server_addr
-                && new_cfg.port == config.port
-                && new_cfg.screen_name == config.screen_name;
-            let sharing_changed = new_cfg.language_only != config.language_only;
-            let only_speed_changed = core_same
-                && new_cfg.language_sync_mode == config.language_sync_mode
-                && (new_cfg.client_mouse_speed - config.client_mouse_speed).abs() > 0.001;
-            let only_layout_changed = core_same
-                && new_cfg.language_sync_mode == config.language_sync_mode
-                && (new_cfg.client_mouse_speed - config.client_mouse_speed).abs() <= 0.001
-                && new_cfg.layout.nodes != config.layout.nodes;
-            let only_lang_changed = core_same
-                && (new_cfg.client_mouse_speed - config.client_mouse_speed).abs() <= 0.001
-                && new_cfg.layout.nodes == config.layout.nodes
-                && (new_cfg.language_sync_mode != config.language_sync_mode
-                    || new_cfg.detect_alt_shift_chord != config.detect_alt_shift_chord
-                    || new_cfg.sync_os_layout_changes != config.sync_os_layout_changes
-                    || new_cfg.sync_server_when_on_client != config.sync_server_when_on_client
-                    || new_cfg.fallback_hotkey_pulse != config.fallback_hotkey_pulse);
-
-            config = new_cfg;
-            if desired_running {
-                if core_same && sharing_changed {
-                    engine.send_command(EngineCommand::SetLanguageOnly(config.language_only));
+        // 2. Read one complete configuration for both explicit starts and live updates.
+        if let Some(new_cfg) = std::fs::read(&cfg_path)
+            .ok()
+            .and_then(|bytes| read_config_change(bytes, &mut last_valid))
+        {
+            if *desired_running.get_or_insert(new_cfg.auto_start_engine) && !start_requested {
+                match config.as_ref().and_then(|old| live_updates(old, &new_cfg)) {
+                    Some(updates) => {
+                        for update in updates {
+                            engine.send_command(update);
+                        }
+                    }
+                    None => start_requested = true,
                 }
-                if only_speed_changed {
-                    engine.send_command(EngineCommand::SetMouseSpeed(config.client_mouse_speed));
-                } else if only_layout_changed {
-                    engine.send_command(EngineCommand::UpdateLayout(config.layout.clone()));
-                } else if only_lang_changed {
-                    engine.send_command(EngineCommand::UpdateLanguageConfig {
-                        mode: config.language_sync_mode,
-                        detect_alt_shift_chord: config.detect_alt_shift_chord,
-                        sync_os_layout_changes: config.sync_os_layout_changes,
-                        sync_server_when_on_client: config.sync_server_when_on_client,
-                        fallback_hotkey_pulse: config.fallback_hotkey_pulse,
-                    });
-                } else if !core_same || !sharing_changed {
-                    engine.stop();
-                    engine.start(config.clone());
-                }
+            }
+            config = Some(new_cfg);
+        }
+        if start_requested {
+            if let Some(saved) = &config {
+                engine.start(saved.clone());
             }
         }
 
@@ -151,6 +168,7 @@ fn run_service_agent() {
                 }
             }
         }
+        std::thread::sleep(Duration::from_millis(250));
     }
 }
 
@@ -206,4 +224,89 @@ fn main() -> eframe::Result<()> {
             Ok(Box::new(DeskflowApp::new(config, tray)))
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deskflow_rs_protocol::LanguageSyncMode;
+
+    #[test]
+    fn partial_saves_keep_the_last_valid_config_and_retry() {
+        let mut last_valid = Vec::new();
+        let mut cfg = AppConfig::default();
+        cfg.language_only = true;
+        let first = serde_json::to_vec(&cfg).unwrap();
+        assert!(read_config_change(first.clone(), &mut last_valid).unwrap().language_only);
+        assert!(read_config_change(first[..first.len() / 2].to_vec(), &mut last_valid).is_none());
+        assert_eq!(last_valid, first);
+        assert!(read_config_change(first, &mut last_valid).is_none());
+        cfg.language_only = false;
+        let next = serde_json::to_vec(&cfg).unwrap();
+        assert!(!read_config_change(next, &mut last_valid).unwrap().language_only);
+    }
+
+    #[test]
+    fn saving_unchanged_or_gui_settings_keeps_the_session() {
+        let cfg = AppConfig::default();
+        assert!(live_updates(&cfg, &cfg).unwrap().is_empty());
+        let new = AppConfig {
+            launch_at_startup: true,
+            auto_start_engine: false,
+            minimize_to_tray: false,
+            start_minimized: true,
+            auto_check_updates: false,
+            github_repo: String::new(),
+            ..cfg.clone()
+        };
+        assert!(live_updates(&cfg, &new).unwrap().is_empty());
+    }
+
+    #[test]
+    fn one_save_applies_all_live_changes() {
+        let cfg = AppConfig::default();
+        let mut new = AppConfig {
+            language_only: true,
+            client_mouse_speed: 1.5,
+            language_sync_mode: LanguageSyncMode::ServerToClient,
+            detect_alt_shift_chord: false,
+            sync_os_layout_changes: false,
+            sync_server_when_on_client: false,
+            fallback_hotkey_pulse: false,
+            ..cfg.clone()
+        };
+        new.layout.nodes[1].grid_x = -1.0;
+        let updates = live_updates(&cfg, &new).unwrap();
+        assert!(matches!(updates.as_slice(), [
+            EngineCommand::SetLanguageOnly(true),
+            EngineCommand::SetMouseSpeed(speed),
+            EngineCommand::UpdateLayout(layout),
+            EngineCommand::UpdateLanguageConfig {
+                mode: LanguageSyncMode::ServerToClient,
+                detect_alt_shift_chord: false,
+                sync_os_layout_changes: false,
+                sync_server_when_on_client: false,
+                fallback_hotkey_pulse: false,
+            },
+        ] if *speed == 1.5 && layout.nodes == new.layout.nodes));
+        new.port += 1;
+        assert!(live_updates(&cfg, &new).is_none());
+    }
+
+    #[test]
+    fn client_ignores_server_options_but_applies_its_own_language_settings() {
+        let cfg = AppConfig { role: AppRole::Client, ..Default::default() };
+        let mut new = AppConfig {
+            language_only: true,
+            client_mouse_speed: 2.0,
+            edge_deadzone_px: 5,
+            detect_alt_shift_chord: false,
+            ..cfg.clone()
+        };
+        assert!(matches!(live_updates(&cfg, &new).unwrap().as_slice(), [
+            EngineCommand::UpdateLanguageConfig { detect_alt_shift_chord: false, .. },
+        ]));
+        new.auto_reconnect = false;
+        assert!(live_updates(&cfg, &new).is_none());
+    }
 }

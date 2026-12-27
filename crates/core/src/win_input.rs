@@ -9,6 +9,11 @@ use deskflow_rs_protocol::MouseBtn;
 #[cfg(windows)]
 mod cursor;
 
+#[cfg(all(test, windows))]
+pub(crate) fn pointer_hidden_for_test() -> bool {
+    unsafe { cursor::pointer_hidden() }
+}
+
 #[cfg(windows)]
 fn absolute_units(norm: f32) -> i32 {
     (norm.clamp(0.0, 1.0) * 65535.0).round() as i32
@@ -84,14 +89,30 @@ pub struct HookHandle {
     #[cfg(windows)]
     cursor_window: isize,
     join: Option<thread::JoinHandle<()>>,
-    pub capturing: Arc<AtomicBool>,
+    #[cfg(windows)]
+    desktop: String,
+    #[cfg(windows)]
+    installed: bool,
 }
 
 impl HookHandle {
+    pub fn ready(&self) -> bool {
+        #[cfg(windows)]
+        return self.installed && self.join.as_ref().is_some_and(|j| !j.is_finished());
+        #[cfg(not(windows))]
+        true
+    }
+
+    pub fn needs_restart(&self, active: &str) -> bool {
+        #[cfg(windows)]
+        return !self.ready() || (!active.is_empty() && active != self.desktop);
+        #[cfg(not(windows))]
+        { let _ = active; false }
+    }
+
     pub fn set_capturing(&self, active: bool) -> bool {
-        // The hook thread changes its capture flag and hider in one operation.
-        let ok = self.set_cursor_hidden(active);
-        self.capturing.store(active && ok, Ordering::SeqCst);
+        // The same hook thread owns both routing and cursor visibility.
+        let ok = (!active || self.ready()) && self.set_cursor_hidden(active);
         if !ok {
             sync_capture_flag(false);
         }
@@ -101,7 +122,6 @@ impl HookHandle {
     pub fn return_at(&self, x: i32, y: i32) -> bool {
         #[cfg(windows)]
         if cursor::return_at(self.cursor_window, x, y) {
-            self.capturing.store(false, Ordering::SeqCst);
             return true;
         }
         let _ = (x, y);
@@ -124,10 +144,6 @@ impl HookHandle {
         }
         let _ = last_abs;
         self.set_cursor_hidden(true)
-    }
-
-    pub fn is_capturing(&self) -> bool {
-        self.capturing.load(Ordering::SeqCst)
     }
 
     pub fn stop(&mut self) {
@@ -344,7 +360,7 @@ mod platform {
     use std::ptr;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::mpsc::Sender;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
     use std::thread;
 
     use deskflow_rs_protocol::MouseBtn;
@@ -355,10 +371,6 @@ mod platform {
         DF_ALLOWOTHERACCOUNTHOOK, UOI_NAME,
     };
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
-    use windows_sys::Win32::UI::Input::{
-        GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE,
-        RAWINPUTHEADER, RIDEV_INPUTSINK, RID_INPUT, RIM_TYPEMOUSE,
-    };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
         KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
@@ -368,16 +380,16 @@ mod platform {
         VK_LCONTROL, VK_LMENU, VK_MENU, VK_RCONTROL, VK_RMENU, VK_SCROLL,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-        GetCursorPos, GetMessageW, GetSystemMetrics, PostThreadMessageW, RegisterClassW,
+        CallNextHookEx, DestroyWindow, DispatchMessageW,
+        GetCursorPos, GetMessageW, GetSystemMetrics, PostThreadMessageW,
         SetCursorPos, SetProcessDPIAware, SetWindowsHookExW, SystemParametersInfoW,
-        TranslateMessage, UnhookWindowsHookEx, HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT,
-        LLKHF_EXTENDED, LLKHF_INJECTED, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, SM_CXSCREEN,
+        TranslateMessage, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT,
+        LLKHF_EXTENDED, LLKHF_INJECTED, MSG, MSLLHOOKSTRUCT, SM_CXSCREEN,
         SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-        WH_KEYBOARD_LL, WH_MOUSE_LL, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
         WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT,
         WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
-        WNDCLASSW, XBUTTON1, XBUTTON2,
+        XBUTTON1, XBUTTON2,
     };
 
     use super::{DesktopAttachResult, HookHandle, HookMode, InjectAction, RawInputEvent, ScreenBounds};
@@ -409,20 +421,11 @@ mod platform {
     static CTRL_DOWN: AtomicBool = AtomicBool::new(false);
     static ALT_DOWN: AtomicBool = AtomicBool::new(false);
     static HOOK_ACTIVE_COUNT: AtomicU32 = AtomicU32::new(0);
-    static LAST_RAW_WHEEL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
     /// Unique tag written into `dwExtraInfo` on our own `SendInput` events so low-level hooks
     /// ignore our own synthetic input while STILL capturing Windows Precision TouchPad gestures
     /// (two-finger scroll, pinch-to-zoom, tap-to-click) that Windows marks with `LLMHF_INJECTED`!
     const DESKFLOW_EXTRA_INFO: usize = 0x4446_5253;
-
-    fn mono_ms() -> u64 {
-        use std::time::{SystemTime, UNIX_EPOCH};
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0)
-    }
 
     /// Returns `(left_shift_held, right_shift_held)` as observed by the low-level keyboard hook.
     pub fn held_shift_keys() -> (bool, bool) {
@@ -756,68 +759,7 @@ mod platform {
         }
     }
 
-    unsafe extern "system" fn raw_input_wnd_proc(
-        hwnd: windows_sys::Win32::Foundation::HWND,
-        msg: u32,
-        wparam: WPARAM,
-        lparam: LPARAM,
-    ) -> LRESULT {
-        if msg == WM_INPUT && CAPTURING.load(Ordering::SeqCst) {
-            let mut size: u32 = std::mem::size_of::<RAWINPUT>() as u32;
-            let mut raw: RAWINPUT = std::mem::zeroed();
-            let copied = GetRawInputData(
-                lparam as HRAWINPUT,
-                RID_INPUT,
-                &mut raw as *mut RAWINPUT as *mut _,
-                &mut size,
-                std::mem::size_of::<RAWINPUTHEADER>() as u32,
-            );
-            if copied != u32::MAX && raw.header.dwType == RIM_TYPEMOUSE {
-                let mouse = raw.data.mouse;
-                // 1. Hardware relative mouse & TouchPad pointer deltas (bit 0 == 0 => MOUSE_MOVE_RELATIVE)
-                if (mouse.usFlags & 1) == 0 && (mouse.lLastX != 0 || mouse.lLastY != 0) {
-                    if let Ok(g) = HOOK_STATE.lock() {
-                        if let Some(tx) = &g.tx {
-                            let _ = tx.send(RawInputEvent::MouseDelta {
-                                dx: mouse.lLastX,
-                                dy: mouse.lLastY,
-                            });
-                        }
-                    }
-                }
-                // 2. Precision TouchPad two-finger vertical/horizontal scroll & mouse wheel deltas
-                //    (ignore synthetic SendInput events where hDevice is null).
-                if !raw.header.hDevice.is_null() {
-                    const RI_MOUSE_WHEEL: u16 = 0x0400;
-                    const RI_MOUSE_HWHEEL: u16 = 0x0800;
-                    let btn_flags = mouse.Anonymous.Anonymous.usButtonFlags;
-                    let btn_data = mouse.Anonymous.Anonymous.usButtonData;
-                    let delta = (btn_data as i16) as i32;
-                    if delta != 0 && (btn_flags & (RI_MOUSE_WHEEL | RI_MOUSE_HWHEEL)) != 0 {
-                        LAST_RAW_WHEEL_MS.store(mono_ms(), Ordering::SeqCst);
-                        let (dx, dy) = if (btn_flags & RI_MOUSE_WHEEL) != 0 {
-                            (0, delta)
-                        } else {
-                            (delta, 0)
-                        };
-                        if let Ok(g) = HOOK_STATE.lock() {
-                            if let Some(tx) = &g.tx {
-                                let _ = tx.send(RawInputEvent::MouseWheel { dx, dy });
-                            }
-                        }
-                    }
-                }
-            }
-            return 0;
-        }
-        DefWindowProcW(hwnd, msg, wparam, lparam)
-    }
-
-    pub fn start_hooks(
-        mode: HookMode,
-        tx: Sender<RawInputEvent>,
-        capturing: Arc<AtomicBool>,
-    ) -> HookHandle {
+    pub fn start_hooks(mode: HookMode, tx: Sender<RawInputEvent>) -> HookHandle {
         {
             let mut g = HOOK_STATE.lock().unwrap();
             g.tx = Some(tx);
@@ -829,14 +771,14 @@ mod platform {
         CAPTURING.store(false, Ordering::SeqCst);
         HOOK_ACTIVE_COUNT.fetch_add(1, Ordering::SeqCst);
 
-        let (tid_tx, tid_rx) = std::sync::mpsc::channel::<(u32, isize)>();
+        let (tid_tx, tid_rx) = std::sync::mpsc::channel::<(u32, isize, String, bool)>();
 
         let join = thread::Builder::new()
             .name("deskflow-rs-winhook".to_string())
             .spawn(move || unsafe {
                 // Attach to the active input desktop (Winlogon pre-login / Lock Screen / UAC / Default)
                 // BEFORE creating hooks or message windows so SetThreadDesktop succeeds.
-                attach_input_desktop();
+                let (desktop_handle, attach) = attach_current_thread_keep_handle();
 
                 let tid = GetCurrentThreadId();
                 let cursor_window = super::cursor::create(mode);
@@ -849,58 +791,8 @@ mod platform {
                     ptr::null_mut()
                 };
 
-                // Hidden message-only window receiving unclamped Raw Input mouse deltas
-                // while the server pointer is hidden at the exit pixel.
-                let raw_hwnd = if mode == HookMode::Server {
-                    let cls: Vec<u16> = "DeskflowRSRawInputClass"
-                        .encode_utf16()
-                        .chain(std::iter::once(0))
-                        .collect();
-                    let wc = WNDCLASSW {
-                        style: 0,
-                        lpfnWndProc: Some(raw_input_wnd_proc),
-                        cbClsExtra: 0,
-                        cbWndExtra: 0,
-                        hInstance: hmod,
-                        hIcon: ptr::null_mut(),
-                        hCursor: ptr::null_mut(),
-                        hbrBackground: ptr::null_mut(),
-                        lpszMenuName: ptr::null(),
-                        lpszClassName: cls.as_ptr(),
-                    };
-                    RegisterClassW(&wc);
-                    let hwnd = CreateWindowExW(
-                        0,
-                        cls.as_ptr(),
-                        cls.as_ptr(),
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        HWND_MESSAGE,
-                        ptr::null_mut(),
-                        hmod,
-                        ptr::null(),
-                    );
-                    if !hwnd.is_null() {
-                        let rid = RAWINPUTDEVICE {
-                            usUsagePage: 0x01, // Generic Desktop Controls
-                            usUsage: 0x02,     // Mouse
-                            dwFlags: RIDEV_INPUTSINK,
-                            hwndTarget: hwnd,
-                        };
-                        RegisterRawInputDevices(
-                            &rid,
-                            1,
-                            std::mem::size_of::<RAWINPUTDEVICE>() as u32,
-                        );
-                    }
-                    hwnd
-                } else {
-                    ptr::null_mut()
-                };
-
+                let installed = attach.attached && !kb_hook.is_null() && !cursor_window.is_null()
+                    && (mode != HookMode::Server || !ms_hook.is_null());
                 let mut msg = MSG {
                     hwnd: ptr::null_mut(),
                     message: 0,
@@ -910,7 +802,7 @@ mod platform {
                     pt: POINT { x: 0, y: 0 },
                 };
 
-                let _ = tid_tx.send((tid, cursor_window as isize));
+                let _ = tid_tx.send((tid, cursor_window as isize, attach.desktop_name, installed));
                 while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
                     TranslateMessage(&msg);
                     DispatchMessageW(&msg);
@@ -919,9 +811,7 @@ mod platform {
                 if !cursor_window.is_null() {
                     DestroyWindow(cursor_window);
                 }
-                if !raw_hwnd.is_null() {
-                    DestroyWindow(raw_hwnd);
-                }
+                close_desktop_handle(desktop_handle);
                 if !kb_hook.is_null() {
                     UnhookWindowsHookEx(kb_hook);
                 }
@@ -936,12 +826,13 @@ mod platform {
             })
             .expect("failed to spawn Windows hook thread");
 
-        let (thread_id, cursor_window) = tid_rx.recv().unwrap_or_default();
+        let (thread_id, cursor_window, desktop, installed) = tid_rx.recv().unwrap_or_default();
         HookHandle {
             thread_id,
             cursor_window,
             join: Some(join),
-            capturing,
+            desktop,
+            installed,
         }
     }
 
@@ -1063,25 +954,6 @@ mod platform {
             if info.dwExtraInfo == DESKFLOW_EXTRA_INFO {
                 return CallNextHookEx(ptr::null_mut(), code, wparam, lparam);
             }
-            if (info.flags & LLMHF_INJECTED) != 0 {
-                let msg = wparam as u32;
-                let is_touchpad_gesture_msg = matches!(
-                    msg,
-                    WM_MOUSEWHEEL
-                        | WM_MOUSEHWHEEL
-                        | WM_LBUTTONDOWN
-                        | WM_LBUTTONUP
-                        | WM_RBUTTONDOWN
-                        | WM_RBUTTONUP
-                        | WM_MBUTTONDOWN
-                        | WM_MBUTTONUP
-                        | WM_XBUTTONDOWN
-                        | WM_XBUTTONUP
-                );
-                if !is_touchpad_gesture_msg {
-                    return CallNextHookEx(ptr::null_mut(), code, wparam, lparam);
-                }
-            }
 
             let msg = wparam as u32;
             let capturing = CAPTURING.load(Ordering::SeqCst);
@@ -1091,7 +963,19 @@ mod platform {
                     x: info.pt.x,
                     y: info.pt.y,
                 }),
-                WM_MOUSEMOVE => None,
+                WM_MOUSEMOVE => {
+                    // WH_MOUSE_LL reports the proposed point before Windows applies
+                    // it. Eating the event keeps the actual cursor stationary at
+                    // the exit, so each proposal is relative to that same anchor.
+                    let mut anchor = POINT { x: 0, y: 0 };
+                    if GetCursorPos(&mut anchor) == 0 {
+                        None
+                    } else {
+                        let dx = info.pt.x.saturating_sub(anchor.x);
+                        let dy = info.pt.y.saturating_sub(anchor.y);
+                        (dx != 0 || dy != 0).then_some(RawInputEvent::MouseDelta { dx, dy })
+                    }
+                }
                 WM_LBUTTONDOWN if capturing => Some(RawInputEvent::MouseButton {
                     button: MouseBtn::Left,
                     pressed: true,
@@ -1130,25 +1014,12 @@ mod platform {
                         pressed: msg == WM_XBUTTONDOWN,
                     })
                 }
-                WM_MOUSEWHEEL if capturing => {
-                    // Skip duplicate if WM_INPUT already emitted this wheel event within 25ms
-                    let last = LAST_RAW_WHEEL_MS.load(Ordering::SeqCst);
-                    if mono_ms().saturating_sub(last) > 25 {
-                        let delta = ((info.mouseData >> 16) as i16) as i32;
-                        Some(RawInputEvent::MouseWheel { dx: 0, dy: delta })
-                    } else {
-                        None
-                    }
-                }
-                WM_MOUSEHWHEEL if capturing => {
-                    let last = LAST_RAW_WHEEL_MS.load(Ordering::SeqCst);
-                    if mono_ms().saturating_sub(last) > 25 {
-                        let delta = ((info.mouseData >> 16) as i16) as i32;
-                        Some(RawInputEvent::MouseWheel { dx: delta, dy: 0 })
-                    } else {
-                        None
-                    }
-                }
+                WM_MOUSEWHEEL if capturing => Some(RawInputEvent::MouseWheel {
+                    dx: 0, dy: (info.mouseData >> 16) as i16 as i32,
+                }),
+                WM_MOUSEHWHEEL if capturing => Some(RawInputEvent::MouseWheel {
+                    dx: (info.mouseData >> 16) as i16 as i32, dy: 0,
+                }),
                 _ => None,
             };
 
@@ -1401,9 +1272,7 @@ mod platform {
 
 #[cfg(not(windows))]
 mod platform {
-    use std::sync::atomic::AtomicBool;
     use std::sync::mpsc::Sender;
-    use std::sync::Arc;
 
     use deskflow_rs_protocol::MouseBtn;
 
@@ -1445,16 +1314,8 @@ mod platform {
     }
     pub fn release_server_stuck_mods() {}
     pub fn ensure_client_cursor_visible() {}
-    pub fn start_hooks(
-        _mode: HookMode,
-        _tx: Sender<RawInputEvent>,
-        capturing: Arc<AtomicBool>,
-    ) -> HookHandle {
-        HookHandle {
-            thread_id: 0,
-            join: None,
-            capturing,
-        }
+    pub fn start_hooks(_mode: HookMode, _tx: Sender<RawInputEvent>) -> HookHandle {
+        HookHandle { thread_id: 0, join: None }
     }
     pub fn sync_capture_flag(_active: bool) {}
     pub fn stop_hook_thread(_thread_id: u32) {}
