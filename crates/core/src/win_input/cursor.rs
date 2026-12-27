@@ -11,18 +11,19 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use super::{get_cursor_pos, sync_capture_flag, virtual_screen_bounds, HookMode};
+use super::{get_cursor_pos, inject_mouse_rel, sync_capture_flag, virtual_screen_bounds, HookMode};
 
 const SET_HIDDEN: u32 = WM_APP + 37;
 const RETURN_AT: u32 = WM_APP + 38;
 const HIDE_AFTER_MOVE: u32 = WM_APP + 39;
 const CHECK_HIDDEN: u32 = WM_APP + 40;
 const WATCH_POINTER: usize = 1;
-// Four i32 slots in the window's private storage, indexed in bytes.
+// Window-private i32 slots, indexed in bytes.
 const SERVER: i32 = 0;
 const HIDE_COUNT: i32 = 4;
 const EXIT_X: i32 = 8;
 const EXIT_Y: i32 = 12;
+const REFRESHES: i32 = 16;
 
 // The window underneath either exit pixel can still have a WM_SETCURSOR
 // pending. Give it a bounded chance to settle while the hook queues input.
@@ -65,7 +66,7 @@ pub(super) unsafe fn create(mode: HookMode) -> HWND {
         lpfnWndProc: Some(window_proc),
         hInstance: instance,
         hCursor: blank_cursor(),
-        cbWndExtra: 16,
+        cbWndExtra: 20,
         lpszClassName: name.as_ptr(),
         ..std::mem::zeroed()
     };
@@ -128,7 +129,19 @@ unsafe fn cover(hwnd: HWND, (x, y): (i32, i32)) -> bool {
         SetCapture(hwnd);
     }
     SetCursor(blank_cursor());
+    refresh_hit_test(hwnd);
     true
+}
+
+unsafe fn refresh_hit_test(hwnd: HWND) {
+    // Once captured the server eats every physical move. Windows may still
+    // associate the cursor with the window below us until a move is accepted.
+    // A tagged zero-delta move refreshes hit testing with no warp or feedback.
+    let attempts = GetWindowLongW(hwnd, REFRESHES);
+    if attempts < 3 {
+        SetWindowLongW(hwnd, REFRESHES, attempts + 1);
+        inject_mouse_rel(0, 0);
+    }
 }
 
 unsafe fn restore(hwnd: HWND) {
@@ -153,7 +166,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         RETURN_AT if server => {
             // Position the pointer before letting physical events through. A
             // delayed worker warp could otherwise undo the next mouse move.
-            let ok = SetCursorPos(wp as i32, lp as i32);
+            let target = (wp as i32, lp as i32);
+            if SetCursorPos(target.0, target.1) == 0 || get_cursor_pos() != target {
+                SetCursorPos(target.0, target.1);
+            }
+            let ok = get_cursor_pos() == target;
             restore(hwnd);
             sync_capture_flag(false);
             return ok as LRESULT;
@@ -169,6 +186,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             let exit = if msg == HIDE_AFTER_MOVE { (wp as i32, lp as i32) } else { pos };
             SetWindowLongW(hwnd, EXIT_X, exit.0);
             SetWindowLongW(hwnd, EXIT_Y, exit.1);
+            SetWindowLongW(hwnd, REFRESHES, 0);
             if !hidden {
                 let mut count = 1;
                 while ShowCursor(0) >= 0 && count < 10 {
@@ -213,7 +231,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 }
             } else if !pointer_hidden() {
                 SetCursor(blank_cursor());
+                refresh_hit_test(hwnd);
             } else {
+                if GetWindowLongW(hwnd, REFRESHES) != 0 {
+                    SetWindowLongW(hwnd, REFRESHES, 0);
+                }
                 return 2;
             }
             return 1;
@@ -298,6 +320,7 @@ mod tests {
         let mut client = start_hooks(HookMode::ClientPassive, tx.clone());
         let (mut input, _) = InputInjector::new();
         for i in 0..12 {
+            eprintln!("Testing client cursor at edge {i}");
             let (entry, (norm_x, norm_y)) = edge(i);
             input.send(InjectAction::MouseAbs { norm_x, norm_y });
             input.flush();
@@ -339,6 +362,7 @@ mod tests {
 
         let server = start_hooks(HookMode::Server, tx);
         for i in 0..12 {
+            eprintln!("Testing server cursor at edge {i}");
             let (exit, _) = edge(i);
             set_cursor_pos(exit.0, exit.1);
             assert!(server.set_capturing(true));
