@@ -120,8 +120,9 @@ fn windows_server_handoff_and_reconnect() {
         }
         assert_eq!(next(&mut stream, &engine), Message::ReleaseAllKeys);
         assert_eq!(next(&mut stream, &engine), Message::ScreenLeave);
-        wait_for(&engine, |s| s.active_screen == SERVER && !pointer_hidden_for_test());
-        assert!(get_cursor_pos().0 <= edge - 4);
+        wait_for(&engine, |s| {
+            s.active_screen == SERVER && !pointer_hidden_for_test() && get_cursor_pos().0 <= edge - 4
+        });
         if cycle == 2 {
             assert!(matches!(next(&mut stream, &engine), Message::SetLanguageSyncMode { language_only: true, .. }));
             set_cursor_pos(edge - 3, y);

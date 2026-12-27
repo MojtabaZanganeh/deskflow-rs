@@ -24,13 +24,20 @@ const HIDE_COUNT: i32 = 4;
 const EXIT_X: i32 = 8;
 const EXIT_Y: i32 = 12;
 
-// Let a previous WM_SETCURSOR settle on the secondary screen, as Deskflow
-// does on leave. The timer keeps repairing visibility independently. A late
-// paint must never undo a successful change of input ownership.
-unsafe fn settle_client(hwnd: HWND) {
-    for _ in 0..4 {
+// The window underneath either exit pixel can still have a WM_SETCURSOR
+// pending. Give it a bounded chance to settle while the hook queues input.
+// The timer keeps repairing visibility independently. A late paint must
+// never undo a successful change of input ownership.
+unsafe fn settle_cursor(hwnd: HWND) {
+    let mut stable = 0;
+    for _ in 0..6 {
         std::thread::sleep(Duration::from_millis(8));
-        if SendMessageW(hwnd, CHECK_HIDDEN, 0, 0) != 1 {
+        match SendMessageW(hwnd, CHECK_HIDDEN, 0, 0) {
+            0 => break,
+            1 => stable = 0,
+            _ => stable += 1,
+        }
+        if stable == 2 {
             break;
         }
     }
@@ -78,7 +85,11 @@ pub(super) unsafe fn create(mode: HookMode) -> HWND {
 pub(super) fn set_hidden(handle: isize, hidden: bool) -> bool {
     // Wait for the owning thread before sending the next absolute mouse move.
     handle != 0 && unsafe {
-        SendMessageW(handle as HWND, SET_HIDDEN, hidden as usize, 0) != 0
+        let ok = SendMessageW(handle as HWND, SET_HIDDEN, hidden as usize, 0) != 0;
+        if ok && hidden {
+            settle_cursor(handle as HWND);
+        }
+        ok
     }
 }
 
@@ -94,7 +105,7 @@ pub(super) fn hide_after_move(handle: isize, x: f32, y: f32) -> bool {
     let y = b.y + pixel(y, b.height);
     handle != 0 && unsafe {
         let ok = SendMessageW(handle as HWND, HIDE_AFTER_MOVE, x as usize, y as isize) != 0;
-        if ok { settle_client(handle as HWND); }
+        if ok { settle_cursor(handle as HWND); }
         ok
     }
 }

@@ -67,7 +67,6 @@ pub fn run_client(
             }
         };
 
-        attempt = 0;
         // Each new connection starts on the current desktop with a fresh
         // event queue. Chords from a disconnected session cannot replay.
         let (raw_tx, raw_rx) = mpsc::channel::<RawInputEvent>();

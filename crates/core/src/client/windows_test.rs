@@ -52,6 +52,9 @@ fn windows_client_handoff_and_disconnect() {
     let b = virtual_screen_bounds();
     let start = (b.x + b.width / 3, b.y + b.height / 3);
     set_cursor_pos(start.0, start.1);
+    // A hosted desktop may start with no visible pointer. Language-only
+    // traffic must preserve its initial state until the first real entry.
+    let initial_hidden = pointer_hidden_for_test();
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -108,12 +111,12 @@ fn windows_client_handoff_and_disconnect() {
         lang_id, hkl: 0, seq: 1, source: SERVER.into(),
     }).unwrap();
     checkpoint(&mut server, 1);
-    wait_for(&engine, start, false, SERVER);
+    wait_for(&engine, start, initial_hidden, SERVER);
     assert_eq!(engine.snapshot().peers[0].active_lang, lang_id);
     write_message(&mut server, &sharing(true)).unwrap();
     write_message(&mut server, &stray).unwrap();
     checkpoint(&mut server, 2);
-    wait_for(&engine, start, false, SERVER);
+    wait_for(&engine, start, initial_hidden, SERVER);
 
     let center = |p: i32, size: i32| (p as f32 + 0.5) / size as f32;
     let y = b.height / 4;
