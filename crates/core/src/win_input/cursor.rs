@@ -60,6 +60,10 @@ unsafe fn describe_cursor(hwnd: HWND) {
     GetWindowRect(hwnd, &mut rect);
     let pos = get_cursor_pos();
     let hit = WindowFromPoint(POINT { x: pos.0, y: pos.1 });
+    let above = GetWindow(hwnd, GW_HWNDPREV);
+    eprintln!("hider styles={:#x} ex={:#x} above={above:?} {:?} hit ex={:#x} dpi bounds={:?}",
+        GetWindowLongW(hwnd, GWL_STYLE), GetWindowLongW(hwnd, GWL_EXSTYLE), name(above),
+        GetWindowLongW(hit, GWL_EXSTYLE), virtual_screen_bounds());
     eprintln!("pointer={pos:?} rect={:?} hider={hwnd:?} count={} visible={} hit={hit:?} {:?} fg={:?} flags={} cursor={:?} blank={:?} refreshes={}",
         (rect.left, rect.top, rect.right, rect.bottom), GetWindowLongW(hwnd, HIDE_COUNT),
         IsWindowVisible(hwnd), name(hit), name(GetForegroundWindow()), info.flags,
@@ -95,7 +99,7 @@ pub(super) unsafe fn create(mode: HookMode) -> HWND {
     // The class is process-wide and is reused after a desktop switch.
     RegisterClassW(&class);
     let hwnd = CreateWindowExW(
-        WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+        WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
         name.as_ptr(), name.as_ptr(), WS_POPUP, 0, 0, 1, 1,
         ptr::null_mut(), ptr::null_mut(), instance, ptr::null(),
     );
@@ -142,7 +146,14 @@ pub(super) unsafe fn pointer_hidden() -> bool {
 
 unsafe fn cover(hwnd: HWND, (x, y): (i32, i32)) -> bool {
     // A click-through window leaves the cursor shape up to the app beneath it.
-    if SetWindowPos(hwnd, HWND_TOPMOST, x, y, 1, 1, SWP_NOACTIVATE | SWP_SHOWWINDOW) == 0 {
+    // HWND_TOPMOST selects the topmost group. HWND_TOP also raises the
+    // existing window within that group when a different window got focus.
+    let top = if GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST == 0 {
+        HWND_TOPMOST
+    } else {
+        HWND_TOP
+    };
+    if SetWindowPos(hwnd, top, x, y, 1, 1, SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER) == 0 {
         return false;
     }
     // Like Deskflow's deskLeave, keep the cursor owned by the hider while
