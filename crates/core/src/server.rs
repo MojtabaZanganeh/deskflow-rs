@@ -795,7 +795,7 @@ fn handle_client_connection(
     }
 
     while !stop_flag.load(Ordering::SeqCst) {
-        match read_message(&mut stream) {
+        match stream.message() {
             Ok(msg) => {
                 if tx.send(ClientEvent::Message { id, msg }).is_err() {
                     break;

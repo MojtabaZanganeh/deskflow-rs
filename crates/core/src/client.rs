@@ -241,7 +241,7 @@ fn run_client_session(
         .name("deskflow-rs-client-rx".to_string())
         .spawn(move || {
             while !stop_c.load(Ordering::SeqCst) && net_alive_c.load(Ordering::SeqCst) {
-                match read_message(&mut stream) {
+                match stream.message() {
                     Ok(msg) => {
                         if net_tx.send(msg).is_err() {
                             break;

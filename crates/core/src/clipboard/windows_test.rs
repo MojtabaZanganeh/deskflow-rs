@@ -267,7 +267,12 @@ fn windows_delayed_excel_clipboard_keeps_mouse_and_handoff_responsive() {
             write_message(&mut peer, &Message::ScreenEnter { norm_x: 0.5, norm_y: 0.5, active_lang: 0 }).unwrap();
             write_message(&mut peer, &Message::MouseMoveAbs { norm_x: 0.25, norm_y: 0.75 }).unwrap();
             write_message(&mut peer, &Message::KeepAlive { ts_ms: 200+i as u64 }).unwrap();
-            assert_eq!(read_message(&mut peer).unwrap(), Message::KeepAliveAck { ts_ms: 200+i as u64 });
+            loop {
+                match read_message(&mut peer).unwrap() {
+                    Message::ClipboardFragmentAck { .. } => (),
+                    msg => { assert_eq!(msg, Message::KeepAliveAck { ts_ms: 200+i as u64 }); break; }
+                }
+            }
             wait(|| !pointer_hidden_for_test());
             assert!(start.elapsed() < Duration::from_millis(500), "bulk clipboard delayed input");
             assert_eq!(engine.snapshot().clipboard_syncs, count, "partial copy reached Windows clipboard");

@@ -158,6 +158,9 @@ pub enum Message {
     /// Fragment of an encoded clipboard snapshot. Input frames can interleave.
     ClipboardFragment { transfer_id: u64, total_size: u32, offset: u32, data: Vec<u8> },
 
+    /// Confirms network receipt, bounding clipboard bytes ahead of input in TCP buffers.
+    ClipboardFragmentAck { transfer_id: u64, next_offset: u32 },
+
     /// Begins streaming a copied file (video, image, etc.) from `CF_HDROP`.
     ClipboardFileBegin {
         transfer_id: u64,

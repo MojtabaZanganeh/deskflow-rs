@@ -32,6 +32,7 @@ const TAG_CLIPBOARD_FILE_CHUNK: u8 = 21;
 const TAG_CLIPBOARD_FILE_END: u8 = 22;
 const TAG_CLIPBOARD_BUNDLE: u8 = 23;
 const TAG_CLIPBOARD_FRAGMENT: u8 = 24;
+const TAG_CLIPBOARD_FRAGMENT_ACK: u8 = 25;
 /// Bound one clipboard write so interactive packets can pass between fragments.
 pub const CLIPBOARD_FRAGMENT_BYTES: usize = 16 * 1024;
 
@@ -189,6 +190,11 @@ pub fn encode_message(msg: &Message) -> Result<Vec<u8>, CodecError> {
                 buf.extend_from_slice(format.name.as_bytes());
                 buf.extend_from_slice(&format.data);
             }
+        }
+        Message::ClipboardFragmentAck { transfer_id, next_offset } => {
+            buf.push(TAG_CLIPBOARD_FRAGMENT_ACK);
+            buf.extend_from_slice(&transfer_id.to_be_bytes());
+            buf.extend_from_slice(&next_offset.to_be_bytes());
         }
         Message::ClipboardFragment { transfer_id, total_size, offset, data } => {
             if !valid_fragment(*total_size, *offset, data.len()) {
@@ -372,6 +378,10 @@ pub fn read_message<R: Read>(reader: &mut R) -> Result<Message, CodecError> {
                 file_count,
             })
         }
+        TAG_CLIPBOARD_FRAGMENT_ACK => {
+            if payload.len() != 12 { return Err(CodecError::MalformedPayload(tag)); }
+            Ok(Message::ClipboardFragmentAck { transfer_id: read_u64(payload, 0, tag)?, next_offset: read_u32(payload, 8, tag)? })
+        }
         TAG_CLIPBOARD_FRAGMENT => {
             let transfer_id = read_u64(payload, 0, tag)?;
             let total_size = read_u32(payload, 8, tag)?;
@@ -484,6 +494,8 @@ mod tests {
 
     #[test]
     fn clipboard_fragment_bounds_and_binary_roundtrip() {
+        let ack = Message::ClipboardFragmentAck { transfer_id: 42, next_offset: 16384 };
+        assert_eq!(read_message(&mut Cursor::new(encode_message(&ack).unwrap())).unwrap(), ack);
         let msg = Message::ClipboardFragment { transfer_id: 42, total_size: 50000, offset: 0, data: vec![255; CLIPBOARD_FRAGMENT_BYTES] };
         let bytes = encode_message(&msg).unwrap();
         assert_eq!(read_message(&mut Cursor::new(bytes.clone())).unwrap(), msg);

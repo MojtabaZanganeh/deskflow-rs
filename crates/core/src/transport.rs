@@ -5,9 +5,9 @@ use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, SyncSender};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Weak, Condvar, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use deskflow_rs_protocol::{codec::{encode_message, CLIPBOARD_FRAGMENT_BYTES}, Message, MAX_FRAME_LEN};
 
@@ -87,6 +87,8 @@ pub(crate) struct PeerWriter {
     link: Arc<Connection>,
     tx: SyncSender<Frame>,
     clipboard_chunks: AtomicBool,
+    fragment_ack: Mutex<Option<(u64, u32, bool)>>,
+    fragment_ready: Condvar,
 }
 
 /// Retry idle socket reads inside Read so read_exact retains partial frames.
@@ -95,6 +97,29 @@ pub(crate) struct PeerReader {
     socket: TcpStream,
     link: Arc<Connection>,
     stop: Arc<AtomicBool>,
+    writer: Arc<PeerWriter>,
+}
+
+impl PeerReader {
+    pub(crate) fn message(&mut self) -> Result<Message, deskflow_rs_protocol::codec::CodecError> {
+        loop {
+            let msg = deskflow_rs_protocol::read_message(self)?;
+            match msg {
+                Message::ClipboardFragmentAck { transfer_id, next_offset } => {
+                    self.writer.acknowledge_fragment(transfer_id, next_offset);
+                }
+                Message::ClipboardFragment { transfer_id, offset, ref data, .. } => {
+                    if !self.writer.send(&Message::ClipboardFragmentAck {
+                        transfer_id, next_offset: offset + data.len() as u32,
+                    }) {
+                        return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "Fragment acknowledgement failed").into());
+                    }
+                    return Ok(msg);
+                }
+                _ => return Ok(msg),
+            }
+        }
+    }
 }
 
 impl Read for PeerReader {
@@ -127,16 +152,17 @@ impl PeerWriter {
         thread::Builder::new()
             .name("deskflow-rs-peer-tx".into())
             .spawn(move || worker.write_loop(rx))?;
-        Ok(Arc::new(Self { link, tx, clipboard_chunks: AtomicBool::new(false) }))
+        Ok(Arc::new(Self { link, tx, clipboard_chunks: AtomicBool::new(false),
+            fragment_ack: Mutex::new(None), fragment_ready: Condvar::new() }))
     }
 
     pub(crate) fn shutdown(&self) {
         self.link.close();
     }
 
-    pub(crate) fn reader(&self, socket: TcpStream, stop: Arc<AtomicBool>) -> io::Result<PeerReader> {
+    pub(crate) fn reader(self: &Arc<Self>, socket: TcpStream, stop: Arc<AtomicBool>) -> io::Result<PeerReader> {
         socket.set_read_timeout(Some(Duration::from_millis(200)))?;
-        Ok(PeerReader { socket, link: Arc::clone(&self.link), stop })
+        Ok(PeerReader { socket, link: Arc::clone(&self.link), stop, writer: Arc::clone(self) })
     }
 
     pub(crate) fn send(&self, msg: &Message) -> bool {
@@ -157,8 +183,12 @@ impl PeerWriter {
                 for (i, data) in bytes.chunks(CLIPBOARD_FRAGMENT_BYTES).enumerate() {
                     let fragment = Message::ClipboardFragment { transfer_id, total_size: bytes.len() as u32,
                         offset: (i * CLIPBOARD_FRAGMENT_BYTES) as u32, data: data.to_vec() };
-                    // One outstanding clipboard fragment, allowing control/input between writes.
-                    if !self.send_clipboard_frame(&fragment, session) { return false; }
+                    // TCP write completion only means copied into the local kernel buffer.
+                    // Require remote receipt so bulk data cannot fill that buffer ahead of input.
+                    let next_offset = (i * CLIPBOARD_FRAGMENT_BYTES + data.len()) as u32;
+                    *self.fragment_ack.lock().unwrap() = Some((transfer_id, next_offset, false));
+                    if !self.send_clipboard_frame(&fragment, session)
+                        || !self.wait_fragment(transfer_id, next_offset, session) { return false; }
                 }
                 return true;
             }
@@ -168,6 +198,26 @@ impl PeerWriter {
 
     pub(crate) fn enable_clipboard_chunks(&self, enabled: bool) {
         self.clipboard_chunks.store(enabled, Ordering::Relaxed);
+    }
+
+    fn acknowledge_fragment(&self, transfer_id: u64, next_offset: u32) {
+        if let Some((id, offset, ready)) = self.fragment_ack.lock().unwrap().as_mut() {
+            if *id == transfer_id && *offset == next_offset {
+                *ready = true;
+                self.fragment_ready.notify_one();
+            }
+        }
+    }
+
+    fn wait_fragment(&self, transfer_id: u64, next_offset: u32, session: &Weak<()>) -> bool {
+        let deadline = Instant::now() + IO_TIMEOUT;
+        let mut ack = self.fragment_ack.lock().unwrap();
+        loop {
+            if session.upgrade().is_none() || self.link.closed.load(Ordering::SeqCst) { return false; }
+            if *ack == Some((transfer_id, next_offset, true)) { return true; }
+            if Instant::now() >= deadline { return false; }
+            ack = self.fragment_ready.wait_timeout(ack, Duration::from_millis(50)).unwrap().0;
+        }
     }
 
     fn send_clipboard_frame(&self, msg: &Message, session: &Weak<()>) -> bool {
@@ -274,6 +324,8 @@ mod tests {
         let writer = PeerWriter {
             tx,
             clipboard_chunks: AtomicBool::new(false),
+            fragment_ack: Mutex::new(None),
+            fragment_ready: Condvar::new(),
             link: Arc::new(Connection {
                 socket: server,
                 closed: AtomicBool::new(false),
@@ -307,26 +359,33 @@ mod tests {
 
     #[test]
     fn large_clipboard_transfer_yields_to_input_between_fragments() {
-        let (server, mut client) = pair();
+        let (server, client) = pair();
         let writer = PeerWriter::start(&server).unwrap();
         writer.enable_clipboard_chunks(true);
+        let mut source = writer.reader(server, Arc::new(AtomicBool::new(false))).unwrap();
+        let acknowledgements = thread::spawn(move || while source.message().is_ok() {});
+        let receiver = PeerWriter::start(&client).unwrap();
+        let mut client = receiver.reader(client, Arc::new(AtomicBool::new(false))).unwrap();
         let session = Arc::new(());
         let token = Arc::downgrade(&session);
         let w = Arc::clone(&writer);
         let image = Message::ClipboardImage { dib: vec![7; 12*1024*1024], seq: 4 };
         let worker = thread::spawn(move || w.send_clipboard(&image, &token));
-        assert!(matches!(read_message(&mut client).unwrap(), Message::ClipboardFragment { offset: 0, .. }));
+        assert!(matches!(client.message().unwrap(), Message::ClipboardFragment { offset: 0, .. }));
         let controls = [Message::MouseMoveAbs { norm_x: 0.25, norm_y: 0.75 },
             Message::ReleaseAllKeys, Message::ScreenLeave, Message::KeepAlive { ts_ms: 42 }];
         for msg in &controls { assert!(writer.send(msg)); }
+        // Model a slow network consumer. Remote acknowledgements keep the
+        // kernel send buffer from accumulating the remainder of the image.
+        thread::sleep(Duration::from_millis(150));
         let mut received = 0;
         let mut fragments = 1;
         while received < controls.len() {
-            match read_message(&mut client).unwrap() {
+            match client.message().unwrap() {
                 Message::ClipboardFragment { data, .. } => {
                     assert!(data.len() <= CLIPBOARD_FRAGMENT_BYTES);
                     fragments += 1;
-                    assert!(fragments < 128, "input queued behind the entire clipboard");
+                    assert!(fragments <= 3, "clipboard filled the TCP buffer ahead of input");
                 }
                 msg => { assert_eq!(msg, controls[received]); received += 1; }
             }
@@ -335,9 +394,62 @@ mod tests {
         drop(session);
         assert!(writer.send(&Message::ScreenLeave));
         loop {
-            if read_message(&mut client).unwrap() == Message::ScreenLeave { break; }
+            if client.message().unwrap() == Message::ScreenLeave { break; }
         }
         assert!(!worker.join().unwrap());
+        writer.shutdown();
+        receiver.shutdown();
+        acknowledgements.join().unwrap();
+    }
+
+    #[test]
+    fn fragmented_snapshot_completes_using_remote_acknowledgements() {
+        let (server, client) = pair();
+        let writer = PeerWriter::start(&server).unwrap();
+        writer.enable_clipboard_chunks(true);
+        let mut source = writer.reader(server, Arc::new(AtomicBool::new(false))).unwrap();
+        let acknowledgements = thread::spawn(move || source.message());
+        let receiver = PeerWriter::start(&client).unwrap();
+        let mut sink = receiver.reader(client, Arc::new(AtomicBool::new(false))).unwrap();
+        let session = Arc::new(());
+        let token = Arc::downgrade(&session);
+        let w = Arc::clone(&writer);
+        let expected = Message::ClipboardImage { seq: 7, dib: vec![42; 2*1024*1024] };
+        let msg = expected.clone();
+        let sender = thread::spawn(move || w.send_clipboard(&msg, &token));
+        let mut bytes = Vec::new();
+        loop {
+            let Message::ClipboardFragment { offset, total_size, data, .. } = sink.message().unwrap()
+                else { panic!("clipboard fragment expected") };
+            assert_eq!(offset as usize, bytes.len());
+            bytes.extend(data);
+            if bytes.len() == total_size as usize { break; }
+        }
+        assert!(sender.join().unwrap());
+        assert_eq!(read_message(&mut std::io::Cursor::new(bytes)).unwrap(), expected);
+        assert!(receiver.send(&Message::ScreenLeave));
+        assert_eq!(acknowledgements.join().unwrap().unwrap(), Message::ScreenLeave);
+        writer.shutdown();
+        receiver.shutdown();
+    }
+
+    #[test]
+    fn fragment_acknowledgements_match_the_copy_and_cancel_promptly() {
+        let (server, _client) = pair();
+        let writer = PeerWriter::start(&server).unwrap();
+        let session = Arc::new(());
+        let token = Arc::downgrade(&session);
+        *writer.fragment_ack.lock().unwrap() = Some((7, 16384, false));
+        writer.acknowledge_fragment(6, 16384);
+        writer.acknowledge_fragment(7, 32768);
+        assert_eq!(*writer.fragment_ack.lock().unwrap(), Some((7, 16384, false)));
+        writer.acknowledge_fragment(7, 16384);
+        assert!(writer.wait_fragment(7, 16384, &token));
+        *writer.fragment_ack.lock().unwrap() = Some((7, 32768, false));
+        drop(session);
+        let start = Instant::now();
+        assert!(!writer.wait_fragment(7, 32768, &token));
+        assert!(start.elapsed() < Duration::from_millis(100));
         writer.shutdown();
     }
 }
