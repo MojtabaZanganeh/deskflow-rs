@@ -70,6 +70,64 @@ jobs:
           if (Test-Path 'dist/ui-performance.json') { Get-Content 'dist/ui-performance.json' }
           if ($ui.ExitCode -ne 0) { throw "UI performance check failed with exit $($ui.ExitCode)" }
 
+      - name: Capture Persian update notes on hosted Windows
+        if: runner.environment == 'github-hosted'
+        timeout-minutes: 1
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Drawing
+          Add-Type @'
+          using System;
+          using System.Runtime.InteropServices;
+          public static class NotesWindow {
+            [StructLayout(LayoutKind.Sequential)]
+            public struct RECT { public int Left, Top, Right, Bottom; }
+            [DllImport("user32.dll")]
+            public static extern bool GetWindowRect(IntPtr window, out RECT rect);
+            [DllImport("user32.dll")]
+            public static extern bool ShowWindow(IntPtr window, int command);
+          }
+          '@
+          $preview = Start-Process -FilePath 'target/release/deskflow-rs.exe' -ArgumentList '--ci-update-notes' -WindowStyle Hidden -PassThru -RedirectStandardError 'dist/update-notes-stderr.txt'
+          try {
+            $deadline = [DateTime]::UtcNow.AddSeconds(15)
+            do {
+              Start-Sleep -Milliseconds 250
+              $preview.Refresh()
+              if ($preview.HasExited) { throw 'Update notes preview exited early' }
+            } while ($preview.MainWindowHandle -eq [IntPtr]::Zero -and [DateTime]::UtcNow -lt $deadline)
+            if ($preview.MainWindowHandle -eq [IntPtr]::Zero) { throw 'Update notes preview window not found' }
+            [NotesWindow]::ShowWindow($preview.MainWindowHandle, 4) | Out-Null
+            Start-Sleep -Seconds 2
+            $rect = New-Object NotesWindow+RECT
+            if (-not [NotesWindow]::GetWindowRect($preview.MainWindowHandle, [ref]$rect)) { throw 'Preview bounds unavailable' }
+            $bitmap = New-Object System.Drawing.Bitmap(($rect.Right - $rect.Left), ($rect.Bottom - $rect.Top))
+            $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+            try {
+              $graphics.CopyFromScreen($rect.Left, $rect.Top, 0, 0, $bitmap.Size)
+              $bitmap.Save((Join-Path $PWD 'dist/update-notes-persian.png'), [System.Drawing.Imaging.ImageFormat]::Png)
+            } finally {
+              $graphics.Dispose()
+              $bitmap.Dispose()
+            }
+            $preview.CloseMainWindow() | Out-Null
+            if (-not $preview.WaitForExit(10000)) { throw 'Preview did not close' }
+            if ($preview.ExitCode -ne 0) { throw "Preview failed with exit $($preview.ExitCode)" }
+          } finally {
+            if (-not $preview.HasExited) { $preview.Kill() }
+            Get-Content 'dist/update-notes-stderr.txt'
+          }
+
+      - name: Upload Persian update notes preview
+        if: runner.environment == 'github-hosted' && always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: persian-update-notes-preview
+          path: |
+            dist/update-notes-persian.png
+            dist/update-notes-stderr.txt
+          if-no-files-found: ignore
+
       - name: Check cursor handoff, language layouts and TCP sessions on Windows
         if: runner.environment == 'github-hosted' && !cancelled() && steps.binaries.outcome == 'success'
         timeout-minutes: 2

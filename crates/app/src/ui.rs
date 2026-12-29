@@ -2186,11 +2186,7 @@ impl DeskflowApp {
             if let UpdateUiState::Available(info) = &update_snapshot {
                 if !info.notes.trim().is_empty() {
                     ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(&info.notes)
-                            .size(11.5)
-                            .color(Palette::TEXT_SECONDARY),
-                    );
+                    crate::release_notes::show(ui, &info.notes);
                 }
             }
         });

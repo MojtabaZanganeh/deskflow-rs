@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod theme;
+mod release_notes;
 mod topology_ui;
 mod tray;
 mod ui;
@@ -183,6 +184,10 @@ fn main() -> eframe::Result<()> {
     #[cfg(windows)]
     if args.iter().any(|a| a == "--ci-ui-performance") {
         return ui_performance::run();
+    }
+    #[cfg(windows)]
+    if args.iter().any(|a| a == "--ci-update-notes") {
+        return release_notes::run_visual_check();
     }
 
     // Headless Pre-Login Service Agent mode (spawned automatically by DeskflowRSService)

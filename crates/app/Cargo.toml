@@ -14,6 +14,10 @@ deskflow-rs-core = { path = "../core" }
 eframe.workspace = true
 egui.workspace = true
 serde_json.workspace = true
+arabic_reshaper = "0.4.2"
+unicode-bidi = "0.3.18"
+unicode-bidi-mirroring = "0.4.0"
+unicode-segmentation = "1.12"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true

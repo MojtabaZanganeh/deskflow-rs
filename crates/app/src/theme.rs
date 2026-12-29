@@ -34,6 +34,7 @@ impl Palette {
 
 /// Applies the custom obsidian dark theme globally to the `egui::Context`.
 pub fn apply_theme(ctx: &egui::Context) {
+    install_system_font_fallback(ctx);
     let mut style = (*ctx.style()).clone();
     let mut visuals = egui::Visuals::dark();
 
@@ -82,6 +83,35 @@ pub fn apply_theme(ctx: &egui::Context) {
     style.spacing.scroll.bar_outer_margin = 2.0;
 
     ctx.set_style(style);
+}
+
+fn install_system_font_fallback(ctx: &egui::Context) {
+    #[cfg(windows)]
+    {
+        // Use the user's Windows font in memory. Do not redistribute system
+        // fonts or replace the existing Latin UI fonts. Read only at startup.
+        let windows = std::env::var_os("WINDIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("C:/Windows"));
+        for name in ["tahoma.ttf", "segoeui.ttf"] {
+            let Ok(bytes) = std::fs::read(windows.join("Fonts").join(name)) else {
+                continue;
+            };
+            let mut fonts = egui::FontDefinitions::default();
+            let key = "windows-persian-fallback".to_string();
+            fonts.font_data.insert(
+                key.clone(),
+                std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+            );
+            for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+                fonts.families.entry(family).or_default().push(key.clone());
+            }
+            ctx.set_fonts(fonts);
+            break;
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = ctx;
 }
 
 /// Elevated glass-style card container.
