@@ -45,10 +45,10 @@ jobs:
         id: binaries
         run: cargo build --release --workspace
 
-      - name: Check hidden and minimized UI CPU and restore
+      - name: Install software OpenGL for hosted UI test
         uses: f3d-app/install-mesa-windows-action@1824e370ed7fb1795f5bc88fd1f6c81eb15d92bc
         with:
-          path: target/release
+          path: ${{ github.workspace }}/target/release
           version: 26.3.1
 
       - name: Check hidden and minimized UI CPU and restore

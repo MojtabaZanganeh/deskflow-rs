@@ -929,6 +929,10 @@ fn handle_client_connection(
         Ok(w) => w,
         Err(_) => return,
     };
+    let mut stream = match writer.reader(stream, Arc::clone(&stop_flag)) {
+        Ok(reader) => reader,
+        Err(_) => return,
+    };
 
     if tx.send(ClientEvent::Connected {
         id,

@@ -229,6 +229,10 @@ fn run_client_session(
     let net_alive = Arc::new(AtomicBool::new(true));
     let net_alive_c = Arc::clone(&net_alive);
     let stop_c = Arc::clone(stop_flag);
+    let mut stream = match writer.reader(stream, Arc::clone(stop_flag)) {
+        Ok(reader) => reader,
+        Err(_) => return false,
+    };
     let reader_handle = match thread::Builder::new()
         .name("deskflow-rs-client-rx".to_string())
         .spawn(move || {
@@ -737,17 +741,12 @@ fn run_client_session(
     if is_entered {
         injector.send(InjectAction::ReleaseAllKeys);
     }
-    #[cfg(test)] eprintln!("client stop injector");
     injector.stop_worker();
-    #[cfg(test)] eprintln!("client stop cursor");
     hooks.set_cursor_hidden(false);
     net_alive.store(false, Ordering::SeqCst);
-    #[cfg(test)] eprintln!("client stop writer");
     writer.shutdown();
     drop(net_rx); // also unblock a reader waiting to deliver to a full queue
-    #[cfg(test)] eprintln!("client join reader");
     let _ = reader_handle.join();
-    #[cfg(test)] eprintln!("client reader joined");
     true
 }
 

@@ -1,7 +1,7 @@
 //! Per-peer transport. Only the reader and writer workers block on network I/O.
 //! The engine can return control locally and close a failed link even when a
 //! clipboard transfer is stuck in a socket write.
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, SyncSender};
@@ -88,6 +88,29 @@ pub(crate) struct PeerWriter {
     tx: SyncSender<Frame>,
 }
 
+/// Retry idle socket reads inside Read so read_exact retains partial frames.
+/// A bounded wait also observes local stop when Windows leaves a cloned recv pending.
+pub(crate) struct PeerReader {
+    socket: TcpStream,
+    link: Arc<Connection>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Read for PeerReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() { return Ok(0); }
+        loop {
+            if self.stop.load(Ordering::SeqCst) || self.link.closed.load(Ordering::SeqCst) {
+                return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "Session closed"));
+            }
+            match self.socket.read(buf) {
+                Err(err) if matches!(err.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => continue,
+                result => return result,
+            }
+        }
+    }
+}
+
 impl PeerWriter {
     pub(crate) fn start(stream: &TcpStream) -> io::Result<Arc<Self>> {
         // Dedicated readers keep partial frames in read_exact until completion.
@@ -108,6 +131,11 @@ impl PeerWriter {
 
     pub(crate) fn shutdown(&self) {
         self.link.close();
+    }
+
+    pub(crate) fn reader(&self, socket: TcpStream, stop: Arc<AtomicBool>) -> io::Result<PeerReader> {
+        socket.set_read_timeout(Some(Duration::from_millis(200)))?;
+        Ok(PeerReader { socket, link: Arc::clone(&self.link), stop })
     }
 
     pub(crate) fn send(&self, msg: &Message) -> bool {
@@ -164,8 +192,8 @@ mod tests {
     #[test]
     fn partial_header_and_payload_survive_the_old_read_timeout() {
         let (mut server, mut client) = pair();
-        let _writer = PeerWriter::start(&server).unwrap();
-        assert_eq!(server.read_timeout().unwrap(), None);
+        let writer = PeerWriter::start(&server).unwrap();
+        let mut server = writer.reader(server, Arc::new(AtomicBool::new(false))).unwrap();
         let reader = thread::spawn(move || [read_message(&mut server), read_message(&mut server)]);
         let lang = Message::LanguageSync {
             lang_id: 0x0429,
@@ -227,5 +255,24 @@ mod tests {
         assert!(!writer.send(&Message::ScreenLeave));
         assert!(writer.link.closed.load(Ordering::SeqCst));
         assert!(read_message(&mut client).is_err());
+    }
+
+    #[test]
+    fn local_stop_interrupts_an_idle_or_partial_frame_without_peer_close() {
+        for partial in [false, true] {
+            let (server, mut client) = pair();
+            let writer = PeerWriter::start(&server).unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let mut reader = writer.reader(server, Arc::clone(&stop)).unwrap();
+            if partial { client.write_all(&[0, 0]).unwrap(); }
+            let (done, result) = mpsc::channel();
+            let worker = thread::spawn(move || { let _ = done.send(read_message(&mut reader).is_err()); });
+            thread::sleep(Duration::from_millis(250));
+            stop.store(true, Ordering::SeqCst);
+            writer.shutdown();
+            assert!(result.recv_timeout(Duration::from_secs(2)).expect("local stop left reader blocked"));
+            worker.join().unwrap();
+            drop(client);
+        }
     }
 }
