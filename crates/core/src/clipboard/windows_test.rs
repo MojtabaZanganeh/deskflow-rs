@@ -106,10 +106,10 @@ fn windows_clipboard_bundle_round_trips() {
         };
         wait(||engine.snapshot().peers.len()==1);
         eprintln!("clipboard engine {role:?} connected");
-        // Wait for the engine loop to initialize before changing the clipboard.
-        write_message(&mut peer, &Message::KeepAlive { ts_ms: 42 }).unwrap();
-        loop {
-            if matches!(read_message(&mut peer).unwrap(), Message::KeepAliveAck { ts_ms: 42 }) { break; }
+        // The client publishes Connected before initializing its polling state.
+        if role == AppRole::Client {
+            write_message(&mut peer, &Message::KeepAlive { ts_ms: 42 }).unwrap();
+            assert!(matches!(read_message(&mut peer).unwrap(), Message::KeepAliveAck { ts_ms: 42 }));
         }
         // Reading all local formats must result in one network frame.
         assert!(write_formats(&formats));
