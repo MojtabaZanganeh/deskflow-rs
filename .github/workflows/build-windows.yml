@@ -46,6 +46,12 @@ jobs:
         run: cargo build --release --workspace
 
       - name: Check hidden and minimized UI CPU and restore
+        uses: f3d-app/install-mesa-windows-action@1824e370ed7fb1795f5bc88fd1f6c81eb15d92bc
+        with:
+          path: target/release
+          version: 26.3.1
+
+      - name: Check hidden and minimized UI CPU and restore
         if: runner.environment == 'github-hosted'
         timeout-minutes: 1
         shell: pwsh

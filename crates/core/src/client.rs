@@ -737,12 +737,17 @@ fn run_client_session(
     if is_entered {
         injector.send(InjectAction::ReleaseAllKeys);
     }
+    #[cfg(test)] eprintln!("client stop injector");
     injector.stop_worker();
+    #[cfg(test)] eprintln!("client stop cursor");
     hooks.set_cursor_hidden(false);
     net_alive.store(false, Ordering::SeqCst);
+    #[cfg(test)] eprintln!("client stop writer");
     writer.shutdown();
     drop(net_rx); // also unblock a reader waiting to deliver to a full queue
+    #[cfg(test)] eprintln!("client join reader");
     let _ = reader_handle.join();
+    #[cfg(test)] eprintln!("client reader joined");
     true
 }
 

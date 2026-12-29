@@ -125,7 +125,9 @@ fn windows_clipboard_bundle_round_trips() {
         let count=engine.snapshot().clipboard_syncs;
         thread::sleep(Duration::from_millis(700));
         assert_eq!(engine.snapshot().clipboard_syncs,count,"received bundle echoed back");
+        eprintln!("clipboard engine {role:?} reading text");
         assert_eq!(read_text().unwrap(),"نام\tعدد\r\nآزمایش\t۱۲۳\r\n");
+        eprintln!("clipboard engine {role:?} stopping");
         engine.stop();
         eprintln!("clipboard engine {role:?} stopped");
     }
