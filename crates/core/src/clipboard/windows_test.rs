@@ -230,7 +230,12 @@ fn windows_delayed_excel_clipboard_keeps_mouse_and_handoff_responsive() {
         let stamp = 100 + i as u64;
         write_message(&mut peer, &Message::KeepAlive { ts_ms: stamp }).unwrap();
         assert_eq!(read_message(&mut peer).unwrap(), Message::KeepAliveAck { ts_ms: stamp });
-        wait(|| pointer_hidden_for_test() == hidden);
+        wait(|| {
+            let (x, y) = get_cursor_pos();
+            pointer_hidden_for_test() == hidden && (hidden ||
+                ((x - (bounds.x + bounds.width / 4)).abs() <= 1 &&
+                 (y - (bounds.y + bounds.height * 3 / 4)).abs() <= 1))
+        });
         assert!(started.elapsed() < Duration::from_millis(1000), "clipboard rendering froze input for {:?}", started.elapsed());
         if !hidden {
             let (x, y) = get_cursor_pos();
@@ -241,6 +246,7 @@ fn windows_delayed_excel_clipboard_keeps_mouse_and_handoff_responsive() {
     eprintln!("Input and handoff stayed responsive during delayed rendering in {:?}", started.elapsed());
     let sent = next_clipboard(&mut peer);
     assert!(matches!(sent, Message::ClipboardBundle { .. }));
+    wait(|| engine.snapshot().clipboard_syncs >= 1);
     unsafe { PostMessageW(hwnd as _, WM_CLOSE, 0, 0); }
     owner.join().unwrap();
 
@@ -262,6 +268,7 @@ fn windows_delayed_excel_clipboard_keeps_mouse_and_handoff_responsive() {
             write_message(&mut peer, &Message::MouseMoveAbs { norm_x: 0.25, norm_y: 0.75 }).unwrap();
             write_message(&mut peer, &Message::KeepAlive { ts_ms: 200+i as u64 }).unwrap();
             assert_eq!(read_message(&mut peer).unwrap(), Message::KeepAliveAck { ts_ms: 200+i as u64 });
+            wait(|| !pointer_hidden_for_test());
             assert!(start.elapsed() < Duration::from_millis(500), "bulk clipboard delayed input");
             assert_eq!(engine.snapshot().clipboard_syncs, count, "partial copy reached Windows clipboard");
             assert!(!pointer_hidden_for_test());
@@ -269,5 +276,59 @@ fn windows_delayed_excel_clipboard_keeps_mouse_and_handoff_responsive() {
     }
     wait(|| engine.snapshot().clipboard_syncs > count && clipboard_is(&formats));
     engine.stop();
+
+    // The same delayed read must not stall the server's hook routing either.
+    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    engine.start(AppConfig { role: AppRole::Server, screen_name: "CLIP-SERVER".into(),
+        bind_addr: "127.0.0.1".into(), port, clipboard_sync: true, edge_deadzone_px: 4,
+        layout: deskflow_rs_protocol::ScreenLayout::default_pair("CLIP-SERVER", "CLIP-CLIENT"),
+        ..Default::default() });
+    wait(|| engine.snapshot().run_state == RunState::Listening);
+    let mut peer = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    prepare_handshake(&peer).unwrap();
+    write_magic(&mut peer).unwrap();
+    write_message(&mut peer, &Message::Hello { version: PROTOCOL_VERSION, clipboard_bundle: true,
+        clipboard_chunks: true, name: "CLIP-CLIENT".into(), width: 1280, height: 720,
+        installed_langs: vec![], active_lang: 0 }).unwrap();
+    read_magic(&mut peer).unwrap();
+    assert!(matches!(read_message(&mut peer).unwrap(), Message::HelloAck { accepted: true, .. }));
+    assert!(matches!(read_message(&mut peer).unwrap(), Message::SetLanguageSyncMode { .. }));
+    wait(|| engine.snapshot().peers.len() == 1);
+    let (hwnd, owner) = delayed_owner::start();
+    wait(|| delayed_owner::RENDERING.load(std::sync::atomic::Ordering::SeqCst));
+    let motion = |dx| {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+        let input = INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT {
+            dx, dy: 0, mouseData: 0, dwFlags: MOUSEEVENTF_MOVE, time: 0, dwExtraInfo: 0,
+        } } };
+        assert_eq!(unsafe { SendInput(1, &input, std::mem::size_of::<INPUT>() as i32) }, 1);
+    };
+    let next = |peer: &mut TcpStream| loop {
+        match read_message(peer).unwrap() {
+            Message::KeepAlive { ts_ms } => write_message(peer, &Message::KeepAliveAck { ts_ms }).unwrap(),
+            Message::LanguageSync { .. } => (),
+            msg => break msg,
+        }
+    };
+    let edge = bounds.x + bounds.width - 1;
+    let y = bounds.y + bounds.height / 3;
+    let started = Instant::now();
+    set_cursor_pos(edge - 3, y);
+    motion(16);
+    assert!(matches!(next(&mut peer), Message::ScreenEnter { .. }));
+    wait(|| engine.snapshot().active_screen == "CLIP-CLIENT" && pointer_hidden_for_test());
+    motion(8);
+    assert!(matches!(next(&mut peer), Message::MouseMoveAbs { .. }));
+    motion(-64);
+    assert!(matches!(next(&mut peer), Message::MouseMoveAbs { norm_x: 0.0, .. }));
+    assert_eq!(next(&mut peer), Message::ReleaseAllKeys);
+    assert_eq!(next(&mut peer), Message::ScreenLeave);
+    wait(|| engine.snapshot().active_screen == "CLIP-SERVER" && !pointer_hidden_for_test());
+    assert!(started.elapsed() < Duration::from_millis(1000), "server clipboard rendering froze hook routing");
+    eprintln!("Server routing stayed responsive during delayed rendering in {:?}", started.elapsed());
+    assert!(matches!(next_clipboard(&mut peer), Message::ClipboardBundle { .. }));
+    engine.stop();
+    unsafe { PostMessageW(hwnd as _, WM_CLOSE, 0, 0); }
+    owner.join().unwrap();
     set_cursor_pos(original.0, original.1);
 }

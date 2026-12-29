@@ -53,7 +53,7 @@ impl ClipboardSync {
             let mut last_poll = Instant::now();
             let mut prior_session = Weak::new();
             while !worker_stop.load(Ordering::SeqCst) {
-                let first = rx.recv_timeout(Duration::from_millis(20)).ok();
+                let first = rx.recv_timeout(Duration::from_millis(300)).ok();
                 if worker_stop.load(Ordering::SeqCst) { break; }
                 let (enabled, peers, session, baseline) = {
                     let s = worker_settings.lock().unwrap();

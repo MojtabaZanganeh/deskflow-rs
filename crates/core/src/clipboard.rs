@@ -15,7 +15,7 @@ pub const MAX_SINGLE_FILE_BYTES: u64 = 150 * 1024 * 1024;
 /// Maximum total batch size streamed from `CF_HDROP` (200 MiB).
 pub const MAX_TOTAL_FILES_BYTES: u64 = 200 * 1024 * 1024;
 /// Chunk size used when streaming video/image files across LAN so mouse input stays smooth.
-pub const FILE_CHUNK_SIZE: usize = 16 * 1024;
+pub const FILE_CHUNK_SIZE: usize = 256 * 1024;
 
 /// Content read from the active Windows clipboard.
 #[derive(Debug, Clone)]
