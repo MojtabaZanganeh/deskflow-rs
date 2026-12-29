@@ -191,7 +191,7 @@ mod tests {
 
     #[test]
     fn partial_header_and_payload_survive_the_old_read_timeout() {
-        let (mut server, mut client) = pair();
+        let (server, mut client) = pair();
         let writer = PeerWriter::start(&server).unwrap();
         let mut server = writer.reader(server, Arc::new(AtomicBool::new(false))).unwrap();
         let reader = thread::spawn(move || [read_message(&mut server), read_message(&mut server)]);

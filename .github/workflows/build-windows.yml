@@ -46,10 +46,17 @@ jobs:
         run: cargo build --release --workspace
 
       - name: Install software OpenGL for hosted UI test
-        uses: f3d-app/install-mesa-windows-action@1824e370ed7fb1795f5bc88fd1f6c81eb15d92bc
-        with:
-          path: ${{ github.workspace }}/target/release
-          version: 26.3.1
+        if: runner.environment == 'github-hosted'
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'mesa-26.3.1.7z'
+          $destination = Join-Path $env:RUNNER_TEMP 'deskflow-mesa-26.3.1'
+          Invoke-WebRequest 'https://github.com/pal1000/mesa-dist-win/releases/download/26.3.1/mesa3d-26.3.1-release-msvc.7z' -OutFile $archive
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne '64e84cf13d67dd354640bf443ed0445e6a83afd06a5729f0750b3744d633b3f1') { throw 'Mesa checksum mismatch' }
+          & 'C:/Program Files/7-Zip/7z.exe' x $archive "-o$destination" -y
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item -Path "$destination/x64/*.dll" -Destination 'target/release'
+          'GALLIUM_DRIVER=llvmpipe' | Out-File -FilePath $env:GITHUB_ENV -Append
 
       - name: Check hidden and minimized UI CPU and restore
         if: runner.environment == 'github-hosted'
