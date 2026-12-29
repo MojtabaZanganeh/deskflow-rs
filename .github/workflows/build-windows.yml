@@ -42,6 +42,7 @@ jobs:
         run: cargo test --workspace --verbose
 
       - name: Build release binaries
+        id: binaries
         run: cargo build --release --workspace
 
       - name: Check hidden and minimized UI CPU and restore
@@ -49,13 +50,15 @@ jobs:
         timeout-minutes: 1
         shell: pwsh
         run: |
-          $ui = Start-Process -FilePath 'target/release/deskflow-rs.exe' -ArgumentList '--ci-ui-performance' -WindowStyle Hidden -PassThru
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $ui = Start-Process -FilePath 'target/release/deskflow-rs.exe' -ArgumentList '--ci-ui-performance' -WindowStyle Hidden -PassThru -RedirectStandardError 'dist/ui-stderr.txt'
           if (-not $ui.WaitForExit(45000)) { $ui.Kill(); throw 'UI performance check timed out' }
+          Get-Content 'dist/ui-stderr.txt'
           if (Test-Path 'dist/ui-performance.json') { Get-Content 'dist/ui-performance.json' }
           if ($ui.ExitCode -ne 0) { throw "UI performance check failed with exit $($ui.ExitCode)" }
 
       - name: Check cursor handoff, language layouts and TCP sessions on Windows
-        if: runner.environment == 'github-hosted'
+        if: runner.environment == 'github-hosted' && !cancelled() && steps.binaries.outcome == 'success'
         timeout-minutes: 2
         shell: pwsh
         run: |
