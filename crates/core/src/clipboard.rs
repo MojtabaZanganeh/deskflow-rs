@@ -6,6 +6,7 @@ use std::thread;
 use std::time::Duration;
 
 use deskflow_rs_protocol::{ClipboardFormat, Message};
+pub(crate) mod sync;
 
 /// Maximum uncompressed `CF_DIB` image size accepted (28 MiB, covers 4K screenshots comfortably).
 pub const MAX_IMAGE_BYTES: usize = 28 * 1024 * 1024;
@@ -14,7 +15,7 @@ pub const MAX_SINGLE_FILE_BYTES: u64 = 150 * 1024 * 1024;
 /// Maximum total batch size streamed from `CF_HDROP` (200 MiB).
 pub const MAX_TOTAL_FILES_BYTES: u64 = 200 * 1024 * 1024;
 /// Chunk size used when streaming video/image files across LAN so mouse input stays smooth.
-pub const FILE_CHUNK_SIZE: usize = 256 * 1024;
+pub const FILE_CHUNK_SIZE: usize = 16 * 1024;
 
 /// Content read from the active Windows clipboard.
 #[derive(Debug, Clone)]
@@ -342,7 +343,7 @@ mod platform {
     use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, HWND_MESSAGE};
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
-        OpenClipboard, SetClipboardData, RegisterClipboardFormatW,
+        OpenClipboard, SetClipboardData, RegisterClipboardFormatW, IsClipboardFormatAvailable,
     };
     use windows_sys::Win32::System::Memory::{
         GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT,
@@ -474,7 +475,9 @@ mod platform {
             unsafe {
                 if !open_clipboard_retry() { return None; }
                 let result = (|| {
-                    let hdrop = GetClipboardData(CF_HDROP);
+                    let hdrop = if IsClipboardFormatAvailable(CF_HDROP) != 0 {
+                        GetClipboardData(CF_HDROP)
+                    } else { ptr::null_mut() };
                     if !hdrop.is_null() {
                         if let Some(paths) = read_hdrop_paths(hdrop) {
                             return Some(ClipboardContent::Files(paths));
@@ -487,7 +490,7 @@ mod platform {
                         .chain(FORMAT_NAMES.iter().copied().filter(|&n| n != "CF_UNICODETEXT"));
                     for name in names {
                         let id = format_id(name);
-                        if id == 0 { continue; }
+                        if id == 0 || IsClipboardFormatAvailable(id) == 0 { continue; }
                         let Some(mut data) = read_bytes(GetClipboardData(id), MAX_IMAGE_BYTES.min(MAX_FORMATS_BYTES - total)) else { continue };
                         if name == "CF_UNICODETEXT" {
                             let Some(end) = data.chunks_exact(2).position(|p| p == [0,0]) else { continue };

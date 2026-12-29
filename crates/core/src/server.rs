@@ -13,7 +13,7 @@ use deskflow_rs_protocol::{
     PROTOCOL_VERSION,
 };
 
-use crate::clipboard;
+use crate::clipboard::sync::{ClipboardSync, Peer as ClipboardPeer};
 use crate::transport::{prepare_handshake, PeerWriter, HEARTBEAT, PEER_TIMEOUT};
 use crate::events::{EngineCommand, EngineSnapshot, LogLevel, PeerInfo, RunState};
 use crate::language::{self, accept_sequence, get_active_hkl, layout_short_code, sends, LanguageGuard};
@@ -158,12 +158,7 @@ pub fn run_server(
 
     let mut lang_guard = LanguageGuard::new_with_hkl(get_active_hkl());
     let mut last_keepalive = Instant::now();
-    let mut last_clip_poll = Instant::now();
-    let mut last_clip_seq = clipboard::sequence_number();
-    let mut last_clip_hash: u64 = 0;
-    let mut clip_msg_seq: u64 = 1;
-    let mut clip_file_rx = clipboard::FileReceiver::new();
-    let mut clip_session = Arc::new(());
+    let clipboard_sync = ClipboardSync::new(config.share_clipboard(), Arc::clone(&state));
     let mut last_desktop_poll = Instant::now();
     let mut pending_sent_count: u64 = 0;
     let mut last_stats_flush = Instant::now();
@@ -241,11 +236,7 @@ pub fn run_server(
                         continue;
                     }
                     config.language_only = enabled;
-                    // Cancel pending file/image sends and ignore copies from the disabled period.
-                    clip_session = Arc::new(());
-                    clip_file_rx = clipboard::FileReceiver::new();
-                    last_clip_seq = clipboard::sequence_number();
-                    last_clip_hash = 0;
+                    clipboard_sync.set_enabled(config.share_clipboard());
                     if enabled {
                         router.leave(None, bounds, &config, &clients, &state);
                     }
@@ -380,6 +371,7 @@ pub fn run_server(
                             layout_short_code(active_lang)
                         ),
                     );
+                    clipboard_sync.set_peers(clients.iter().map(|(&id, c)| ClipboardPeer { id, writer: Arc::clone(&c.writer), bundle: c.clipboard_bundle }).collect());
                     // Always push the Server's active Sync Direction Mode so Client stays aligned
                     if let Some(c) = clients.get(&id) {
                         let _ = c.send(&Message::SetLanguageSyncMode {
@@ -460,98 +452,11 @@ pub fn run_server(
                                 router.active.as_ref().map(|r| r.client_id),
                             );
                         }
-                        Message::ClipboardText { .. } | Message::ClipboardImage { .. } | Message::ClipboardBundle { .. }
-                            if config.share_clipboard() => {
-                            let formats = match msg {
-                                Message::ClipboardText { text, .. } => clipboard::text_formats(&text),
-                                Message::ClipboardImage { dib, .. } => clipboard::image_formats(&dib),
-                                Message::ClipboardBundle { formats, .. } => formats,
-                                _ => unreachable!(),
-                            };
-                            let h = clipboard::formats_hash(&formats);
-                            if h != last_clip_hash && clipboard::write_formats(&formats) {
-                                last_clip_hash = h;
-                                last_clip_seq = clipboard::sequence_number();
-                                if let Ok(mut s) = state.lock() {
-                                    s.clipboard_syncs += 1;
-                                    s.push_log(LogLevel::Info, format!("Clipboard synced from client ({} formats)", formats.len()));
-                                }
-                                let seq = clip_msg_seq;
-                                clip_msg_seq += 1;
-                                for (&cid, client) in &clients {
-                                    if cid != id {
-                                        if let Some(relay) = clipboard::formats_message(formats.clone(), seq, client.clipboard_bundle) {
-                                            client.send(&relay);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        Message::ClipboardFileBegin {
-                            transfer_id,
-                            file_index,
-                            file_count,
-                            name,
-                            total_size,
-                        } if config.share_clipboard() => {
-                            clip_file_rx.on_begin(transfer_id, file_index, &name);
-                            let relay = Message::ClipboardFileBegin {
-                                transfer_id,
-                                file_index,
-                                file_count,
-                                name,
-                                total_size,
-                            };
-                            for (&cid, client) in &clients {
-                                if cid != id {
-                                    let _ = client.send(&relay);
-                                }
-                            }
-                        }
-                        Message::ClipboardFileChunk {
-                            transfer_id,
-                            file_index,
-                            data,
-                        } if config.share_clipboard() => {
-                            clip_file_rx.on_chunk(transfer_id, file_index, &data);
-                            let relay = Message::ClipboardFileChunk {
-                                transfer_id,
-                                file_index,
-                                data,
-                            };
-                            for (&cid, client) in &clients {
-                                if cid != id {
-                                    let _ = client.send(&relay);
-                                }
-                            }
-                        }
-                        Message::ClipboardFileEnd {
-                            transfer_id,
-                            file_count,
-                        } if config.share_clipboard() => {
-                            if let Some(paths) = clip_file_rx.on_end(transfer_id) {
-                                last_clip_hash = clipboard::files_hash(&paths);
-                                last_clip_seq = clipboard::sequence_number();
-                                if let Ok(mut s) = state.lock() {
-                                    s.clipboard_syncs += 1;
-                                    s.push_log(
-                                        LogLevel::Info,
-                                        format!(
-                                            "Clipboard files synced from client ({} file(s))",
-                                            paths.len()
-                                        ),
-                                    );
-                                }
-                            }
-                            let relay = Message::ClipboardFileEnd {
-                                transfer_id,
-                                file_count,
-                            };
-                            for (&cid, client) in &clients {
-                                if cid != id {
-                                    let _ = client.send(&relay);
-                                }
-                            }
+                        msg @ (Message::ClipboardText { .. } | Message::ClipboardImage { .. }
+                            | Message::ClipboardBundle { .. } | Message::ClipboardFragment { .. }
+                            | Message::ClipboardFileBegin { .. } | Message::ClipboardFileChunk { .. }
+                            | Message::ClipboardFileEnd { .. }) if config.share_clipboard() => {
+                            clipboard_sync.receive(id, msg);
                         }
                         _ => {}
                     }
@@ -568,6 +473,7 @@ pub fn run_server(
                     if router.active.as_ref().is_some_and(|r| r.client_id == id) {
                         router.leave(None, bounds, &config, &clients, &state);
                     }
+                    clipboard_sync.set_peers(clients.iter().map(|(&id, c)| ClipboardPeer { id, writer: Arc::clone(&c.writer), bundle: c.clipboard_bundle }).collect());
                     sync_peers_snapshot(
                         &state,
                         &clients,
@@ -725,70 +631,7 @@ pub fn run_server(
             }
         }
 
-        // 7. Poll server clipboard changes (text, screenshots/images CF_DIB, and video/files CF_HDROP)
-        if config.share_clipboard() && last_clip_poll.elapsed() >= Duration::from_millis(300) {
-            last_clip_poll = Instant::now();
-            let seq = clipboard::sequence_number();
-            if seq != last_clip_seq {
-                if !clients.is_empty() {
-                    if let Some(content) = clipboard::read_content() {
-                        last_clip_seq = clipboard::sequence_number();
-                        match content {
-                            clipboard::ClipboardContent::Formats(formats) => {
-                                let h = clipboard::formats_hash(&formats);
-                                if h != last_clip_hash {
-                                    let seq = clip_msg_seq;
-                                    clip_msg_seq += 1;
-                                    let mut sent = false;
-                                    for client in clients.values() {
-                                        if let Some(msg) = clipboard::formats_message(formats.clone(), seq, client.clipboard_bundle) {
-                                            sent |= client.send(&msg);
-                                        }
-                                    }
-                                    if sent {
-                                        last_clip_hash = h;
-                                        if let Ok(mut s) = state.lock() {
-                                            s.clipboard_syncs += 1;
-                                            s.push_log(LogLevel::Info, format!("Sent clipboard ({} formats) to client(s)", formats.len()));
-                                        }
-                                    }
-                                }
-                            }
-                            clipboard::ClipboardContent::Files(paths) => {
-                                let h = clipboard::files_hash(&paths);
-                                if h != last_clip_hash {
-                                    last_clip_hash = h;
-                                    let count = paths.len();
-                                    let transfer_id =
-                                        now_ms().wrapping_shl(16) ^ clip_msg_seq;
-                                    clip_msg_seq += 1;
-                                    let writers: Vec<Arc<PeerWriter>> =
-                                        clients.values().map(|c| Arc::clone(&c.writer)).collect();
-                                    let session = Arc::downgrade(&clip_session);
-                                    clipboard::stream_files_async(paths, transfer_id, move |msg| {
-                                        let mut any_ok = false;
-                                        for w in &writers {
-                                            any_ok |= w.send_clipboard(msg, &session);
-                                        }
-                                        any_ok
-                                    });
-                                    if let Ok(mut s) = state.lock() {
-                                        s.clipboard_syncs += 1;
-                                        s.push_log(
-                                            LogLevel::Info,
-                                            format!(
-                                                "Streaming {} clipboard file(s) to client(s)...",
-                                                count
-                                            ),
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        // Clipboard work runs independently of routing and the heartbeat.
 
         // A successful local TCP write does not mean the client is still processing input.
         if last_keepalive.elapsed() >= HEARTBEAT {
@@ -814,6 +657,7 @@ pub fn run_server(
                         router.leave(None, bounds, &config, &clients, &state);
                     }
                 }
+                clipboard_sync.set_peers(clients.iter().map(|(&id, c)| ClipboardPeer { id, writer: Arc::clone(&c.writer), bundle: c.clipboard_bundle }).collect());
                 sync_peers_snapshot(
                     &state,
                     &clients,
@@ -834,6 +678,7 @@ pub fn run_server(
         }
     }
 
+    drop(clipboard_sync);
     router.leave(None, bounds, &config, &clients, &state);
     for client in clients.values() {
         client.shutdown();
@@ -862,10 +707,10 @@ fn handle_client_connection(
         Err(_) => return,
     };
 
-    let (client_name, width, height, installed_langs, active_lang, clipboard_bundle) = match hello {
+    let (client_name, width, height, installed_langs, active_lang, clipboard_bundle, clipboard_chunks) = match hello {
         Message::Hello {
             version,
-            clipboard_bundle,
+            clipboard_bundle, clipboard_chunks,
             name,
             width,
             height,
@@ -880,7 +725,7 @@ fn handle_client_connection(
                     &mut stream,
                     &Message::HelloAck {
                         accepted: false,
-                        clipboard_bundle: false,
+                        clipboard_bundle: false, clipboard_chunks: false,
                         language_only,
                         server_name,
                         width: srv_w,
@@ -892,7 +737,7 @@ fn handle_client_connection(
                 );
                 return;
             }
-            (name, width, height, installed_langs, active_lang, clipboard_bundle)
+            (name, width, height, installed_langs, active_lang, clipboard_bundle, clipboard_chunks)
         }
         _ => return,
     };
@@ -910,7 +755,7 @@ fn handle_client_connection(
         &mut stream,
         &Message::HelloAck {
             accepted: true,
-            clipboard_bundle: true,
+            clipboard_bundle: true, clipboard_chunks: true,
             language_only,
             server_name,
             width: srv_w,
@@ -929,6 +774,7 @@ fn handle_client_connection(
         Ok(w) => w,
         Err(_) => return,
     };
+    writer.enable_clipboard_chunks(clipboard_chunks);
     let mut stream = match writer.reader(stream, Arc::clone(&stop_flag)) {
         Ok(reader) => reader,
         Err(_) => return,

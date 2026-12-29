@@ -9,7 +9,7 @@ use std::sync::{Arc, Weak};
 use std::thread;
 use std::time::Duration;
 
-use deskflow_rs_protocol::{codec::encode_message, Message, MAX_FRAME_LEN};
+use deskflow_rs_protocol::{codec::{encode_message, CLIPBOARD_FRAGMENT_BYTES}, Message, MAX_FRAME_LEN};
 
 pub(crate) const HEARTBEAT: Duration = Duration::from_secs(2);
 pub(crate) const PEER_TIMEOUT: Duration = Duration::from_secs(7);
@@ -86,6 +86,7 @@ impl Connection {
 pub(crate) struct PeerWriter {
     link: Arc<Connection>,
     tx: SyncSender<Frame>,
+    clipboard_chunks: AtomicBool,
 }
 
 /// Retry idle socket reads inside Read so read_exact retains partial frames.
@@ -126,7 +127,7 @@ impl PeerWriter {
         thread::Builder::new()
             .name("deskflow-rs-peer-tx".into())
             .spawn(move || worker.write_loop(rx))?;
-        Ok(Arc::new(Self { link, tx }))
+        Ok(Arc::new(Self { link, tx, clipboard_chunks: AtomicBool::new(false) }))
     }
 
     pub(crate) fn shutdown(&self) {
@@ -143,6 +144,33 @@ impl PeerWriter {
     }
 
     pub(crate) fn send_clipboard(&self, msg: &Message, session: &Weak<()>) -> bool {
+        if self.clipboard_chunks.load(Ordering::Relaxed) && matches!(msg,
+            Message::ClipboardBundle { .. } | Message::ClipboardImage { .. } | Message::ClipboardText { .. })
+        {
+            let Ok(bytes) = encode_message(msg) else { return false };
+            if bytes.len() > CLIPBOARD_FRAGMENT_BYTES {
+                let transfer_id = match msg {
+                    Message::ClipboardBundle { seq, .. } | Message::ClipboardImage { seq, .. }
+                        | Message::ClipboardText { seq, .. } => *seq,
+                    _ => unreachable!(),
+                };
+                for (i, data) in bytes.chunks(CLIPBOARD_FRAGMENT_BYTES).enumerate() {
+                    let fragment = Message::ClipboardFragment { transfer_id, total_size: bytes.len() as u32,
+                        offset: (i * CLIPBOARD_FRAGMENT_BYTES) as u32, data: data.to_vec() };
+                    // One outstanding clipboard fragment, allowing control/input between writes.
+                    if !self.send_clipboard_frame(&fragment, session) { return false; }
+                }
+                return true;
+            }
+        }
+        self.send_clipboard_frame(msg, session)
+    }
+
+    pub(crate) fn enable_clipboard_chunks(&self, enabled: bool) {
+        self.clipboard_chunks.store(enabled, Ordering::Relaxed);
+    }
+
+    fn send_clipboard_frame(&self, msg: &Message, session: &Weak<()>) -> bool {
         if session.upgrade().is_none() {
             return false;
         }
@@ -245,6 +273,7 @@ mod tests {
         let (tx, _rx) = mpsc::sync_channel(1);
         let writer = PeerWriter {
             tx,
+            clipboard_chunks: AtomicBool::new(false),
             link: Arc::new(Connection {
                 socket: server,
                 closed: AtomicBool::new(false),
@@ -274,5 +303,41 @@ mod tests {
             worker.join().unwrap();
             drop(client);
         }
+    }
+
+    #[test]
+    fn large_clipboard_transfer_yields_to_input_between_fragments() {
+        let (server, mut client) = pair();
+        let writer = PeerWriter::start(&server).unwrap();
+        writer.enable_clipboard_chunks(true);
+        let session = Arc::new(());
+        let token = Arc::downgrade(&session);
+        let w = Arc::clone(&writer);
+        let image = Message::ClipboardImage { dib: vec![7; 12*1024*1024], seq: 4 };
+        let worker = thread::spawn(move || w.send_clipboard(&image, &token));
+        assert!(matches!(read_message(&mut client).unwrap(), Message::ClipboardFragment { offset: 0, .. }));
+        let controls = [Message::MouseMoveAbs { norm_x: 0.25, norm_y: 0.75 },
+            Message::ReleaseAllKeys, Message::ScreenLeave, Message::KeepAlive { ts_ms: 42 }];
+        for msg in &controls { assert!(writer.send(msg)); }
+        let mut received = 0;
+        let mut fragments = 1;
+        while received < controls.len() {
+            match read_message(&mut client).unwrap() {
+                Message::ClipboardFragment { data, .. } => {
+                    assert!(data.len() <= CLIPBOARD_FRAGMENT_BYTES);
+                    fragments += 1;
+                    assert!(fragments < 128, "input queued behind the entire clipboard");
+                }
+                msg => { assert_eq!(msg, controls[received]); received += 1; }
+            }
+        }
+        // Revocation stops the remaining bulk transfer without closing input transport.
+        drop(session);
+        assert!(writer.send(&Message::ScreenLeave));
+        loop {
+            if read_message(&mut client).unwrap() == Message::ScreenLeave { break; }
+        }
+        assert!(!worker.join().unwrap());
+        writer.shutdown();
     }
 }

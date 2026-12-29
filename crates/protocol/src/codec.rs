@@ -31,6 +31,9 @@ const TAG_CLIPBOARD_FILE_BEGIN: u8 = 20;
 const TAG_CLIPBOARD_FILE_CHUNK: u8 = 21;
 const TAG_CLIPBOARD_FILE_END: u8 = 22;
 const TAG_CLIPBOARD_BUNDLE: u8 = 23;
+const TAG_CLIPBOARD_FRAGMENT: u8 = 24;
+/// Bound one clipboard write so interactive packets can pass between fragments.
+pub const CLIPBOARD_FRAGMENT_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Error)]
 pub enum CodecError {
@@ -186,6 +189,16 @@ pub fn encode_message(msg: &Message) -> Result<Vec<u8>, CodecError> {
                 buf.extend_from_slice(format.name.as_bytes());
                 buf.extend_from_slice(&format.data);
             }
+        }
+        Message::ClipboardFragment { transfer_id, total_size, offset, data } => {
+            if !valid_fragment(*total_size, *offset, data.len()) {
+                return Err(CodecError::MalformedPayload(TAG_CLIPBOARD_FRAGMENT));
+            }
+            buf.push(TAG_CLIPBOARD_FRAGMENT);
+            buf.extend_from_slice(&transfer_id.to_be_bytes());
+            buf.extend_from_slice(&total_size.to_be_bytes());
+            buf.extend_from_slice(&offset.to_be_bytes());
+            buf.extend_from_slice(data);
         }
         Message::ClipboardFileBegin { .. } => {
             buf.push(TAG_CLIPBOARD_FILE_BEGIN);
@@ -359,6 +372,16 @@ pub fn read_message<R: Read>(reader: &mut R) -> Result<Message, CodecError> {
                 file_count,
             })
         }
+        TAG_CLIPBOARD_FRAGMENT => {
+            let transfer_id = read_u64(payload, 0, tag)?;
+            let total_size = read_u32(payload, 8, tag)?;
+            let offset = read_u32(payload, 12, tag)?;
+            let data = payload.get(16..).ok_or(CodecError::MalformedPayload(tag))?;
+            if !valid_fragment(total_size, offset, data.len()) {
+                return Err(CodecError::MalformedPayload(tag));
+            }
+            Ok(Message::ClipboardFragment { transfer_id, total_size, offset, data: data.to_vec() })
+        }
         TAG_HELLO
         | TAG_HELLO_ACK
         | TAG_LANGUAGE_SYNC
@@ -373,6 +396,11 @@ pub fn read_message<R: Read>(reader: &mut R) -> Result<Message, CodecError> {
         }
         other => Err(CodecError::UnknownTag(other)),
     }
+}
+
+fn valid_fragment(total: u32, offset: u32, len: usize) -> bool {
+    total >= 5 && total as usize <= MAX_FRAME_LEN + 4 && len > 0
+        && len <= CLIPBOARD_FRAGMENT_BYTES && (offset as usize).saturating_add(len) <= total as usize
 }
 
 fn read_u16(buf: &[u8], offset: usize, tag: u8) -> Result<u16, CodecError> {
@@ -449,9 +477,22 @@ mod tests {
     #[test]
     fn legacy_handshakes_do_not_advertise_bundles() {
         let hello = r#"{"Hello":{"version":256,"name":"old","width":1920,"height":1080,"installed_langs":[],"active_lang":1033}}"#;
-        assert!(matches!(serde_json::from_str::<Message>(hello).unwrap(), Message::Hello { clipboard_bundle: false, .. }));
+        assert!(matches!(serde_json::from_str::<Message>(hello).unwrap(), Message::Hello { clipboard_bundle: false, clipboard_chunks: false, .. }));
         let ack = r#"{"HelloAck":{"accepted":true,"server_name":"old","width":1920,"height":1080,"installed_langs":[],"active_lang":1033,"reason":""}}"#;
-        assert!(matches!(serde_json::from_str::<Message>(ack).unwrap(), Message::HelloAck { clipboard_bundle: false, .. }));
+        assert!(matches!(serde_json::from_str::<Message>(ack).unwrap(), Message::HelloAck { clipboard_bundle: false, clipboard_chunks: false, .. }));
+    }
+
+    #[test]
+    fn clipboard_fragment_bounds_and_binary_roundtrip() {
+        let msg = Message::ClipboardFragment { transfer_id: 42, total_size: 50000, offset: 0, data: vec![255; CLIPBOARD_FRAGMENT_BYTES] };
+        let bytes = encode_message(&msg).unwrap();
+        assert_eq!(read_message(&mut Cursor::new(bytes.clone())).unwrap(), msg);
+        for len in [0, 4, 5, 20, bytes.len()-1] {
+            assert!(read_message(&mut Cursor::new(&bytes[..len])).is_err());
+        }
+        for (total, offset, len) in [(0,0,1), (20,19,2), (50000,0,CLIPBOARD_FRAGMENT_BYTES+1), (5,0,0)] {
+            assert!(encode_message(&Message::ClipboardFragment { transfer_id: 1, total_size: total, offset, data: vec![0; len] }).is_err());
+        }
     }
 
     #[test]
@@ -459,7 +500,7 @@ mod tests {
         let samples = vec![
             Message::Hello {
                 version: 0x0100,
-                clipboard_bundle: true,
+                clipboard_bundle: true, clipboard_chunks: false,
                 name: "DESKTOP-MAIN".into(),
                 width: 1920,
                 height: 1080,
@@ -472,7 +513,7 @@ mod tests {
             },
             Message::HelloAck {
                 accepted: true,
-                clipboard_bundle: true,
+                clipboard_bundle: true, clipboard_chunks: false,
                 language_only: true,
                 server_name: "SERVER".into(),
                 width: 1920,

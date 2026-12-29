@@ -60,6 +60,8 @@ pub enum Message {
         version: u16,
         #[serde(default)]
         clipboard_bundle: bool,
+        #[serde(default)]
+        clipboard_chunks: bool,
         name: String,
         width: i32,
         height: i32,
@@ -72,6 +74,8 @@ pub enum Message {
         accepted: bool,
         #[serde(default)]
         clipboard_bundle: bool,
+        #[serde(default)]
+        clipboard_chunks: bool,
         #[serde(default)]
         language_only: bool,
         server_name: String,
@@ -150,6 +154,9 @@ pub enum Message {
 
     /// All supported representations of one clipboard copy, applied together.
     ClipboardBundle { formats: Vec<ClipboardFormat>, seq: u64 },
+
+    /// Fragment of an encoded clipboard snapshot. Input frames can interleave.
+    ClipboardFragment { transfer_id: u64, total_size: u32, offset: u32, data: Vec<u8> },
 
     /// Begins streaming a copied file (video, image, etc.) from `CF_HDROP`.
     ClipboardFileBegin {

@@ -88,19 +88,19 @@ fn windows_clipboard_bundle_round_trips() {
             let mut peer=TcpStream::connect(("127.0.0.1",port)).unwrap();
             prepare_handshake(&peer).unwrap();
             write_magic(&mut peer).unwrap();
-            write_message(&mut peer,&Message::Hello{version:PROTOCOL_VERSION,clipboard_bundle:true,name:"PEER".into(),
+            write_message(&mut peer,&Message::Hello{version:PROTOCOL_VERSION,clipboard_bundle:true,clipboard_chunks:false,name:"PEER".into(),
                 width:1280,height:720,installed_langs:vec![],active_lang:0}).unwrap();
             read_magic(&mut peer).unwrap();
-            assert!(matches!(read_message(&mut peer).unwrap(),Message::HelloAck{clipboard_bundle:true,..}));
+            assert!(matches!(read_message(&mut peer).unwrap(),Message::HelloAck{clipboard_bundle:true,clipboard_chunks:true,..}));
             peer
         } else {
             engine.start(config);
             let (mut peer,_)=listener.accept().unwrap();
             prepare_handshake(&peer).unwrap();
             read_magic(&mut peer).unwrap();
-            assert!(matches!(read_message(&mut peer).unwrap(),Message::Hello{clipboard_bundle:true,..}));
+            assert!(matches!(read_message(&mut peer).unwrap(),Message::Hello{clipboard_bundle:true,clipboard_chunks:true,..}));
             write_magic(&mut peer).unwrap();
-            write_message(&mut peer,&Message::HelloAck{accepted:true,clipboard_bundle:true,language_only:false,
+            write_message(&mut peer,&Message::HelloAck{accepted:true,clipboard_bundle:true,clipboard_chunks:false,language_only:false,
                 server_name:"PEER".into(),width:1280,height:720,installed_langs:vec![],active_lang:0,reason:String::new()}).unwrap();
             peer
         };
@@ -132,4 +132,142 @@ fn windows_clipboard_bundle_round_trips() {
         eprintln!("clipboard engine {role:?} stopped");
     }
     assert!(write_text("clipboard test complete"));
+}
+
+// A real delayed-render owner exercises GetClipboardData waiting for another
+// application's WM_RENDERFORMAT, the path used by copied Excel rows.
+mod delayed_owner {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::System::DataExchange::{OpenClipboard, EmptyClipboard, CloseClipboard, SetClipboardData};
+    use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    pub static RENDERING: AtomicBool = AtomicBool::new(false);
+
+    unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        if message == WM_RENDERFORMAT && wp == 13 {
+            RENDERING.store(true, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(1800));
+            let bytes = super::text_formats("delayed Excel row\t۱۲۳\r\n").remove(0).data;
+            let block = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
+            assert!(!block.is_null());
+            let ptr = GlobalLock(block) as *mut u8;
+            assert!(!ptr.is_null());
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+            GlobalUnlock(block);
+            SetClipboardData(13, block);
+            return 0;
+        }
+        if message == WM_DESTROY { PostQuitMessage(0); return 0; }
+        DefWindowProcW(hwnd, message, wp, lp)
+    }
+
+    pub fn start() -> (usize, std::thread::JoinHandle<()>) {
+        RENDERING.store(false, Ordering::SeqCst);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || unsafe {
+            crate::win_input::attach_input_desktop();
+            let class: Vec<u16> = "DeskflowRSDelayedClipboardTest\0".encode_utf16().collect();
+            let mut wc: WNDCLASSW = std::mem::zeroed();
+            wc.lpfnWndProc = Some(procedure);
+            wc.lpszClassName = class.as_ptr();
+            assert_ne!(RegisterClassW(&wc), 0);
+            let hwnd = CreateWindowExW(0, class.as_ptr(), std::ptr::null(), 0, 0,0,0,0,
+                HWND_MESSAGE, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null());
+            assert!(!hwnd.is_null());
+            assert_ne!(OpenClipboard(hwnd), 0);
+            assert_ne!(EmptyClipboard(), 0);
+            SetClipboardData(13, std::ptr::null_mut());
+            CloseClipboard();
+            tx.send(hwnd as usize).unwrap();
+            let mut msg: MSG = std::mem::zeroed();
+            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg); DispatchMessageW(&msg);
+            }
+            UnregisterClassW(class.as_ptr(), std::ptr::null_mut());
+        });
+        (rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap(), handle)
+    }
+}
+
+#[test]
+#[ignore = "delays clipboard rendering and moves the pointer only on the isolated GitHub runner"]
+fn windows_delayed_excel_clipboard_keeps_mouse_and_handoff_responsive() {
+    use crate::win_input::{get_cursor_pos, pointer_hidden_for_test, set_cursor_pos, virtual_screen_bounds};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+    assert_eq!(std::env::var("RUNNER_ENVIRONMENT").as_deref(), Ok("github-hosted"));
+    let original = get_cursor_pos();
+    assert!(write_text("before delayed copy"));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut engine = EngineHandle::new();
+    engine.start(AppConfig { role: AppRole::Client, screen_name: "CLIP-CLIENT".into(),
+        port: listener.local_addr().unwrap().port(), server_addr: "127.0.0.1".into(),
+        auto_reconnect: false, clipboard_sync: true, language_sync_mode: LanguageSyncMode::ServerToClient,
+        ..Default::default() });
+    let (mut peer, _) = listener.accept().unwrap();
+    prepare_handshake(&peer).unwrap();
+    read_magic(&mut peer).unwrap();
+    assert!(matches!(read_message(&mut peer).unwrap(), Message::Hello { clipboard_chunks: true, .. }));
+    write_magic(&mut peer).unwrap();
+    write_message(&mut peer, &Message::HelloAck { accepted: true, clipboard_bundle: true, clipboard_chunks: true,
+        language_only: false, server_name: "CLIP-SERVER".into(), width: 1280, height: 720,
+        installed_langs: vec![], active_lang: 0, reason: String::new() }).unwrap();
+    wait(|| engine.snapshot().run_state == RunState::Connected);
+    write_message(&mut peer, &Message::KeepAlive { ts_ms: 1 }).unwrap();
+    assert_eq!(read_message(&mut peer).unwrap(), Message::KeepAliveAck { ts_ms: 1 });
+    let (hwnd, owner) = delayed_owner::start();
+    wait(|| delayed_owner::RENDERING.load(std::sync::atomic::Ordering::SeqCst));
+
+    let bounds = virtual_screen_bounds();
+    let started = Instant::now();
+    for (i, hidden) in [false, true, false].into_iter().enumerate() {
+        if hidden {
+            write_message(&mut peer, &Message::ScreenLeave).unwrap();
+        } else {
+            write_message(&mut peer, &Message::ScreenEnter { norm_x: 0.5, norm_y: 0.5, active_lang: 0 }).unwrap();
+            write_message(&mut peer, &Message::MouseMoveAbs { norm_x: 0.25, norm_y: 0.75 }).unwrap();
+        }
+        let stamp = 100 + i as u64;
+        write_message(&mut peer, &Message::KeepAlive { ts_ms: stamp }).unwrap();
+        assert_eq!(read_message(&mut peer).unwrap(), Message::KeepAliveAck { ts_ms: stamp });
+        wait(|| pointer_hidden_for_test() == hidden);
+        assert!(started.elapsed() < Duration::from_millis(1000), "clipboard rendering froze input for {:?}", started.elapsed());
+        if !hidden {
+            let (x, y) = get_cursor_pos();
+            assert!((x - (bounds.x + bounds.width / 4)).abs() <= 1);
+            assert!((y - (bounds.y + bounds.height * 3 / 4)).abs() <= 1);
+        }
+    }
+    eprintln!("Input and handoff stayed responsive during delayed rendering in {:?}", started.elapsed());
+    let sent = next_clipboard(&mut peer);
+    assert!(matches!(sent, Message::ClipboardBundle { .. }));
+    unsafe { PostMessageW(hwnd as _, WM_CLOSE, 0, 0); }
+    owner.join().unwrap();
+
+    // A large atomic bundle arrives in fragments. Mouse/leave/enter frames pass
+    // between them and the previous clipboard survives until the final fragment.
+    let mut formats = fixture();
+    formats.push(ClipboardFormat { name: "Biff8".into(), data: vec![0x42; 2*1024*1024] });
+    let wire = deskflow_rs_protocol::codec::encode_message(&Message::ClipboardBundle { seq: 55, formats: formats.clone() }).unwrap();
+    let count = engine.snapshot().clipboard_syncs;
+    let parts = wire.chunks(deskflow_rs_protocol::codec::CLIPBOARD_FRAGMENT_BYTES);
+    let total_parts = parts.len();
+    for (i, part) in parts.enumerate() {
+        write_message(&mut peer, &Message::ClipboardFragment { transfer_id: 55, total_size: wire.len() as u32,
+            offset: (i*deskflow_rs_protocol::codec::CLIPBOARD_FRAGMENT_BYTES) as u32, data: part.to_vec() }).unwrap();
+        if i % 32 == 0 && i+1 < total_parts {
+            let start = Instant::now();
+            write_message(&mut peer, &Message::ScreenLeave).unwrap();
+            write_message(&mut peer, &Message::ScreenEnter { norm_x: 0.5, norm_y: 0.5, active_lang: 0 }).unwrap();
+            write_message(&mut peer, &Message::MouseMoveAbs { norm_x: 0.25, norm_y: 0.75 }).unwrap();
+            write_message(&mut peer, &Message::KeepAlive { ts_ms: 200+i as u64 }).unwrap();
+            assert_eq!(read_message(&mut peer).unwrap(), Message::KeepAliveAck { ts_ms: 200+i as u64 });
+            assert!(start.elapsed() < Duration::from_millis(500), "bulk clipboard delayed input");
+            assert_eq!(engine.snapshot().clipboard_syncs, count, "partial copy reached Windows clipboard");
+            assert!(!pointer_hidden_for_test());
+        }
+    }
+    wait(|| engine.snapshot().clipboard_syncs > count && clipboard_is(&formats));
+    engine.stop();
+    set_cursor_pos(original.0, original.1);
 }
