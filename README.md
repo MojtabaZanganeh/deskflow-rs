@@ -20,6 +20,8 @@
 - **Windows Installer (`DeskflowRS-Setup-x64.exe`):** Installs both `deskflow-rs.exe` and `deskflow-rs-service.exe` to `Program Files\DeskflowRS`, registers the **Pre-Login Windows Service (`DeskflowRSService`)** so input sharing and `Alt+Shift` language sync work **before login, on the Lock Screen (`Win+L`), across UAC prompts, and inside elevated Admin windows**, and opens TCP port `24810` in Windows Firewall automatically.
 - **Automatic Updates:** Built-in GitHub Releases checker & silent installer updater in **Settings → Software Updates**.
 - **UTF-8 Clipboard Sync:** Bidirectional text sync (Persian, English, full Unicode).
+- **Excel and formatted clipboard:** Transfers Unicode text, HTML, RTF, Excel BIFF/XML, and bitmap representations together. Excel can paste editable cells while other apps can use text or an image. Update both PCs for multiple-format transfer. Older peers receive plain text when available.
+- **Background CPU usage:** The Windows UI sleeps while hidden or minimized and keeps tray restore responsive. Automated Windows checks measure hidden/minimized CPU time and verify restoring the window.
 
 ---
 

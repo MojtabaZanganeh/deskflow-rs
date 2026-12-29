@@ -4,6 +4,8 @@ mod theme;
 mod topology_ui;
 mod tray;
 mod ui;
+#[cfg(windows)]
+mod ui_performance;
 
 use std::time::{Duration, Instant};
 
@@ -174,6 +176,10 @@ fn run_service_agent() {
 
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    #[cfg(windows)]
+    if args.iter().any(|a| a == "--ci-ui-performance") {
+        return ui_performance::run();
+    }
 
     // Headless Pre-Login Service Agent mode (spawned automatically by DeskflowRSService)
     if args.iter().any(|a| a == "--service-agent") {
@@ -221,7 +227,9 @@ fn main() -> eframe::Result<()> {
         Box::new(move |cc| {
             theme::apply_theme(&cc.egui_ctx);
             let tray = TrayHandle::spawn(cc.egui_ctx.clone());
-            Ok(Box::new(DeskflowApp::new(config, tray)))
+            let mut app = DeskflowApp::new(config, tray);
+            app.set_initial_hidden(start_hidden);
+            Ok(Box::new(app))
         }),
     )
 }

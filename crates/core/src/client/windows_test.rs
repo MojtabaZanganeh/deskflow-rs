@@ -91,7 +91,7 @@ fn windows_client_handoff_and_disconnect() {
     let lang_id = if active_lang == 0 { 0x0409 } else { active_lang };
     write_magic(&mut server).unwrap();
     write_message(&mut server, &Message::HelloAck {
-        accepted: true,
+        accepted: true, clipboard_bundle: true,
         language_only: true,
         server_name: SERVER.into(),
         width,

@@ -2,7 +2,7 @@ use std::io::{self, Read, Write};
 
 use thiserror::Error;
 
-use crate::messages::{Message, MouseBtn, PROTOCOL_MAGIC};
+use crate::messages::{ClipboardFormat, Message, MouseBtn, PROTOCOL_MAGIC};
 
 /// Maximum permitted frame payload length (32 MiB) for LAN clipboard images and media chunks.
 pub const MAX_FRAME_LEN: usize = 32 * 1024 * 1024;
@@ -30,6 +30,7 @@ const TAG_CLIPBOARD_IMAGE: u8 = 19;
 const TAG_CLIPBOARD_FILE_BEGIN: u8 = 20;
 const TAG_CLIPBOARD_FILE_CHUNK: u8 = 21;
 const TAG_CLIPBOARD_FILE_END: u8 = 22;
+const TAG_CLIPBOARD_BUNDLE: u8 = 23;
 
 #[derive(Debug, Error)]
 pub enum CodecError {
@@ -164,6 +165,28 @@ pub fn encode_message(msg: &Message) -> Result<Vec<u8>, CodecError> {
             buf.extend_from_slice(&seq.to_be_bytes());
             buf.extend_from_slice(dib);
         }
+        Message::ClipboardBundle { formats, seq } => {
+            if formats.is_empty() || formats.len() > 32 {
+                return Err(CodecError::MalformedPayload(TAG_CLIPBOARD_BUNDLE));
+            }
+            let mut total = 11usize;
+            for format in formats {
+                if format.name.is_empty() || format.name.len() > 128 || format.data.is_empty() {
+                    return Err(CodecError::MalformedPayload(TAG_CLIPBOARD_BUNDLE));
+                }
+                total = total.saturating_add(6).saturating_add(format.name.len()).saturating_add(format.data.len());
+                if total > MAX_FRAME_LEN { return Err(CodecError::FrameTooLarge(total)); }
+            }
+            buf.push(TAG_CLIPBOARD_BUNDLE);
+            buf.extend_from_slice(&seq.to_be_bytes());
+            buf.extend_from_slice(&(formats.len() as u16).to_be_bytes());
+            for format in formats {
+                buf.extend_from_slice(&(format.name.len() as u16).to_be_bytes());
+                buf.extend_from_slice(&(format.data.len() as u32).to_be_bytes());
+                buf.extend_from_slice(format.name.as_bytes());
+                buf.extend_from_slice(&format.data);
+            }
+        }
         Message::ClipboardFileBegin { .. } => {
             buf.push(TAG_CLIPBOARD_FILE_BEGIN);
             serde_json::to_writer(&mut buf, msg)?;
@@ -288,6 +311,33 @@ pub fn read_message<R: Read>(reader: &mut R) -> Result<Message, CodecError> {
                 .to_vec();
             Ok(Message::ClipboardImage { dib, seq })
         }
+        TAG_CLIPBOARD_BUNDLE => {
+            let seq = read_u64(payload, 0, tag)?;
+            let count = read_u16(payload, 8, tag)? as usize;
+            if count == 0 || count > 32 { return Err(CodecError::MalformedPayload(tag)); }
+            let mut offset = 10usize;
+            let mut formats = Vec::with_capacity(count);
+            for _ in 0..count {
+                let name_len = read_u16(payload, offset, tag)? as usize;
+                let data_len = read_u32(payload, offset + 2, tag)? as usize;
+                offset += 6;
+                if name_len == 0 || name_len > 128 || data_len == 0 {
+                    return Err(CodecError::MalformedPayload(tag));
+                }
+                let name_end = offset.checked_add(name_len).ok_or(CodecError::MalformedPayload(tag))?;
+                let data_end = name_end.checked_add(data_len).ok_or(CodecError::MalformedPayload(tag))?;
+                let name = std::str::from_utf8(payload.get(offset..name_end).ok_or(CodecError::MalformedPayload(tag))?)
+                    .map_err(|_| CodecError::MalformedPayload(tag))?.to_owned();
+                let data = payload.get(name_end..data_end).ok_or(CodecError::MalformedPayload(tag))?.to_vec();
+                if formats.iter().any(|f: &ClipboardFormat| f.name == name) {
+                    return Err(CodecError::MalformedPayload(tag));
+                }
+                formats.push(ClipboardFormat { name, data });
+                offset = data_end;
+            }
+            if offset != payload.len() { return Err(CodecError::MalformedPayload(tag)); }
+            Ok(Message::ClipboardBundle { formats, seq })
+        }
         TAG_CLIPBOARD_FILE_CHUNK => {
             let transfer_id = read_u64(payload, 0, tag)?;
             let file_index = read_u32(payload, 8, tag)?;
@@ -377,10 +427,39 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_bundles_are_binary_and_atomic() {
+        let msg = Message::ClipboardBundle { seq: 42, formats: vec![
+            ClipboardFormat { name: "CF_UNICODETEXT".into(), data: vec![0x29,0x06,0,0] },
+            ClipboardFormat { name: "Biff8".into(), data: vec![0,255,0,128] },
+        ] };
+        let wire = encode_message(&msg).unwrap();
+        assert_eq!(read_message(&mut Cursor::new(&wire)).unwrap(), msg);
+        for len in 0..wire.len() {
+            assert!(read_message(&mut Cursor::new(&wire[..len])).is_err());
+        }
+        let mut trailing = wire.clone();
+        trailing.push(0);
+        let len = (trailing.len() - 4) as u32;
+        trailing[..4].copy_from_slice(&len.to_be_bytes());
+        assert!(matches!(read_message(&mut Cursor::new(trailing)), Err(CodecError::MalformedPayload(_))));
+        let bad = Message::ClipboardBundle { seq: 1, formats: vec![] };
+        assert!(encode_message(&bad).is_err());
+    }
+
+    #[test]
+    fn legacy_handshakes_do_not_advertise_bundles() {
+        let hello = r#"{"Hello":{"version":256,"name":"old","width":1920,"height":1080,"installed_langs":[],"active_lang":1033}}"#;
+        assert!(matches!(serde_json::from_str::<Message>(hello).unwrap(), Message::Hello { clipboard_bundle: false, .. }));
+        let ack = r#"{"HelloAck":{"accepted":true,"server_name":"old","width":1920,"height":1080,"installed_langs":[],"active_lang":1033,"reason":""}}"#;
+        assert!(matches!(serde_json::from_str::<Message>(ack).unwrap(), Message::HelloAck { clipboard_bundle: false, .. }));
+    }
+
+    #[test]
     fn roundtrip_binary_and_json_messages() {
         let samples = vec![
             Message::Hello {
                 version: 0x0100,
+                clipboard_bundle: true,
                 name: "DESKTOP-MAIN".into(),
                 width: 1920,
                 height: 1080,
@@ -393,6 +472,7 @@ mod tests {
             },
             Message::HelloAck {
                 accepted: true,
+                clipboard_bundle: true,
                 language_only: true,
                 server_name: "SERVER".into(),
                 width: 1920,

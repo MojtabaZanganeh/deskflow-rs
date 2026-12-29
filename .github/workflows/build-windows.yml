@@ -55,6 +55,16 @@ jobs:
       - name: Build release binaries
         run: cargo build --release --workspace
 
+      - name: Check hidden and minimized UI CPU and restore
+        if: runner.environment == 'github-hosted'
+        timeout-minutes: 1
+        shell: pwsh
+        run: |
+          $ui = Start-Process -FilePath 'target/release/deskflow-rs.exe' -ArgumentList '--ci-ui-performance' -WindowStyle Hidden -PassThru
+          if (-not $ui.WaitForExit(45000)) { $ui.Kill(); throw 'UI performance check timed out' }
+          if (Test-Path 'dist/ui-performance.json') { Get-Content 'dist/ui-performance.json' }
+          if ($ui.ExitCode -ne 0) { throw "UI performance check failed with exit $($ui.ExitCode)" }
+
       - name: Install Inno Setup 6 (if not preinstalled)
         shell: pwsh
         run: |

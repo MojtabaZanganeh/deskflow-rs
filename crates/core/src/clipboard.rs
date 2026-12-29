@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
-use deskflow_rs_protocol::Message;
+use deskflow_rs_protocol::{ClipboardFormat, Message};
 
 /// Maximum uncompressed `CF_DIB` image size accepted (28 MiB, covers 4K screenshots comfortably).
 pub const MAX_IMAGE_BYTES: usize = 28 * 1024 * 1024;
@@ -19,10 +19,89 @@ pub const FILE_CHUNK_SIZE: usize = 256 * 1024;
 /// Content read from the active Windows clipboard.
 #[derive(Debug, Clone)]
 pub enum ClipboardContent {
-    Text(String),
-    ImageDib(Vec<u8>),
+    Formats(Vec<ClipboardFormat>),
     Files(Vec<PathBuf>),
 }
+
+// Registered format IDs vary between PCs. Transfer their stable names and only
+// self-contained memory formats, never OLE objects or process-local handles.
+// Rich formats precede text and images so Excel can select editable cell data.
+pub(crate) const FORMAT_NAMES: &[&str] = &[
+    "Biff12", "Biff8", "Biff5", "XML Spreadsheet", "HTML Format",
+    "Rich Text Format", "Csv", "CF_UNICODETEXT", "CF_DIB",
+];
+pub(crate) const MAX_FORMATS_BYTES: usize = 30 * 1024 * 1024;
+
+pub fn text_formats(text: &str) -> Vec<ClipboardFormat> {
+    vec![ClipboardFormat {
+        name: "CF_UNICODETEXT".into(),
+        data: text.encode_utf16().chain(Some(0)).flat_map(u16::to_le_bytes).collect(),
+    }]
+}
+
+pub fn image_formats(dib: &[u8]) -> Vec<ClipboardFormat> {
+    vec![ClipboardFormat { name: "CF_DIB".into(), data: dib.to_vec() }]
+}
+
+fn unicode_text(data: &[u8]) -> Option<String> {
+    if data.len() < 2 || data.len() % 2 != 0 { return None; }
+    let words: Vec<_> = data.chunks_exact(2).map(|p| u16::from_le_bytes([p[0],p[1]])).collect();
+    let end = words.iter().position(|&c| c == 0)?;
+    String::from_utf16(&words[..end]).ok()
+}
+
+pub(crate) fn valid_formats(formats: &[ClipboardFormat]) -> bool {
+    if formats.is_empty() || formats.len() > FORMAT_NAMES.len() { return false; }
+    let mut total = 0usize;
+    for (i, f) in formats.iter().enumerate() {
+        if !FORMAT_NAMES.contains(&f.name.as_str()) || f.data.is_empty()
+            || f.data.len() > MAX_IMAGE_BYTES
+            || formats[..i].iter().any(|other| other.name == f.name)
+        { return false; }
+        if f.name == "CF_UNICODETEXT" && unicode_text(&f.data).is_none() { return false; }
+        total = total.saturating_add(f.data.len());
+        if total > MAX_FORMATS_BYTES { return false; }
+    }
+    true
+}
+
+/// The hash includes every representation and does not depend on enumeration order.
+pub fn formats_hash(formats: &[ClipboardFormat]) -> u64 {
+    let mut ordered: Vec<_> = formats.iter().collect();
+    ordered.sort_by(|a,b| a.name.cmp(&b.name));
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for f in ordered {
+        for byte in (f.name.len() as u64).to_be_bytes().iter().chain(f.name.as_bytes())
+            .chain((f.data.len() as u64).to_be_bytes().iter()).chain(&f.data)
+        {
+            hash = (hash ^ *byte as u64).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    hash
+}
+
+pub fn formats_message(formats: Vec<ClipboardFormat>, seq: u64, bundle: bool) -> Option<Message> {
+    if !valid_formats(&formats) { return None; }
+    if bundle { return Some(Message::ClipboardBundle { formats, seq }); }
+    // Old peers cannot apply several formats atomically. Keep cells editable
+    // with Unicode text when available, and still support image-only copies.
+    if let Some(text) = formats.iter().find(|f| f.name == "CF_UNICODETEXT")
+        .and_then(|f| unicode_text(&f.data))
+    { return Some(Message::ClipboardText { text, seq }); }
+    formats.into_iter().find(|f| f.name == "CF_DIB")
+        .map(|f| Message::ClipboardImage { dib: f.data, seq })
+}
+
+pub fn read_text() -> Option<String> {
+    match read_content()? {
+        ClipboardContent::Formats(formats) => formats.iter().find(|f| f.name == "CF_UNICODETEXT")
+            .and_then(|f| unicode_text(&f.data)),
+        _ => None,
+    }
+}
+
+pub fn write_text(text: &str) -> bool { write_formats(&text_formats(text)) }
+pub fn write_image_dib(dib: &[u8]) -> bool { write_formats(&image_formats(dib)) }
 
 /// Fast 64-bit FNV-1a hash used to prevent echoing received clipboard content back to its sender.
 pub fn content_hash(bytes: &[u8]) -> u64 {
@@ -259,15 +338,17 @@ mod platform {
     use std::thread;
     use std::time::Duration;
 
+    use windows_sys::Win32::Foundation::{GlobalFree, HWND};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, HWND_MESSAGE};
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
-        OpenClipboard, SetClipboardData,
+        OpenClipboard, SetClipboardData, RegisterClipboardFormatW,
     };
     use windows_sys::Win32::System::Memory::{
         GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT,
     };
 
-    use super::{ClipboardContent, MAX_IMAGE_BYTES};
+    use super::{ClipboardContent, ClipboardFormat, FORMAT_NAMES, MAX_IMAGE_BYTES, MAX_FORMATS_BYTES, valid_formats};
 
     const CF_DIB: u32 = 8;
     const CF_UNICODETEXT: u32 = 13;
@@ -364,47 +445,34 @@ mod platform {
         result
     }
 
-    unsafe fn read_dib_bytes(handle: *mut core::ffi::c_void) -> Option<Vec<u8>> {
+    fn format_id(name: &str) -> u32 {
+        match name {
+            "CF_UNICODETEXT" => CF_UNICODETEXT,
+            "CF_DIB" => CF_DIB,
+            _ => {
+                let wide: Vec<_> = name.encode_utf16().chain(Some(0)).collect();
+                unsafe { RegisterClipboardFormatW(wide.as_ptr()) }
+            }
+        }
+    }
+
+    unsafe fn read_bytes(handle: *mut core::ffi::c_void, max: usize) -> Option<Vec<u8>> {
+        if handle.is_null() { return None; }
         let size = GlobalSize(handle);
-        if size == 0 || size > MAX_IMAGE_BYTES {
-            return None;
-        }
-        let ptr = GlobalLock(handle) as *const u8;
-        if ptr.is_null() {
-            return None;
-        }
-        let bytes = std::slice::from_raw_parts(ptr, size).to_vec();
+        if size == 0 || size > max { return None; }
+        let data = GlobalLock(handle) as *const u8;
+        if data.is_null() { return None; }
+        let bytes = std::slice::from_raw_parts(data, size).to_vec();
         GlobalUnlock(handle);
         Some(bytes)
     }
 
-    unsafe fn read_unicode_text(handle: *mut core::ffi::c_void) -> Option<String> {
-        let ptr = GlobalLock(handle) as *const u16;
-        if ptr.is_null() {
-            return None;
-        }
-        let mut len = 0usize;
-        while *ptr.add(len) != 0 {
-            len += 1;
-            if len > 1_000_000 {
-                break;
-            }
-        }
-        let slice = std::slice::from_raw_parts(ptr, len);
-        let text = String::from_utf16_lossy(slice);
-        GlobalUnlock(handle);
-        Some(text)
-    }
-
-    /// Reads the highest-priority content from the active input desktop's clipboard:
-    /// `CF_HDROP` (copied video/image/files) -> `CF_DIB` (screenshots/copied images) -> `CF_UNICODETEXT`.
+    /// One read contains all supported representations of the same clipboard copy.
     pub fn read_content() -> Option<ClipboardContent> {
         thread::spawn(|| {
             crate::win_input::attach_input_desktop();
             unsafe {
-                if !open_clipboard_retry() {
-                    return None;
-                }
+                if !open_clipboard_retry() { return None; }
                 let result = (|| {
                     let hdrop = GetClipboardData(CF_HDROP);
                     if !hdrop.is_null() {
@@ -412,107 +480,97 @@ mod platform {
                             return Some(ClipboardContent::Files(paths));
                         }
                     }
-                    let hdib = GetClipboardData(CF_DIB);
-                    if !hdib.is_null() {
-                        if let Some(dib) = read_dib_bytes(hdib) {
-                            return Some(ClipboardContent::ImageDib(dib));
+                    let mut formats = Vec::new();
+                    let mut total = 0usize;
+                    // Always reserve text before the larger native/bitmap formats.
+                    let names = std::iter::once("CF_UNICODETEXT")
+                        .chain(FORMAT_NAMES.iter().copied().filter(|&n| n != "CF_UNICODETEXT"));
+                    for name in names {
+                        let id = format_id(name);
+                        if id == 0 { continue; }
+                        let Some(mut data) = read_bytes(GetClipboardData(id), MAX_IMAGE_BYTES.min(MAX_FORMATS_BYTES - total)) else { continue };
+                        if name == "CF_UNICODETEXT" {
+                            let Some(end) = data.chunks_exact(2).position(|p| p == [0,0]) else { continue };
+                            data.truncate((end+1)*2);
                         }
+                        total += data.len();
+                        formats.push(ClipboardFormat { name: name.into(), data });
                     }
-                    let htxt = GetClipboardData(CF_UNICODETEXT);
-                    if !htxt.is_null() {
-                        if let Some(text) = read_unicode_text(htxt) {
-                            if !text.is_empty() {
-                                return Some(ClipboardContent::Text(text));
-                            }
-                        }
-                    }
-                    None
+                    valid_formats(&formats).then_some(ClipboardContent::Formats(formats))
                 })();
                 CloseClipboard();
                 result
             }
-        })
-        .join()
-        .ok()
-        .flatten()
+        }).join().ok().flatten()
     }
 
-    pub fn read_text() -> Option<String> {
-        match read_content() {
-            Some(ClipboardContent::Text(t)) => Some(t),
-            _ => None,
+    // EmptyClipboard/SetClipboardData require a real clipboard owner.
+    struct ClipboardWindow(HWND);
+    impl ClipboardWindow {
+        unsafe fn new() -> Option<Self> {
+            let class: Vec<_> = "STATIC\0".encode_utf16().collect();
+            let hwnd = CreateWindowExW(0, class.as_ptr(), ptr::null(), 0, 0,0,0,0,
+                HWND_MESSAGE, ptr::null_mut(), ptr::null_mut(), ptr::null());
+            (!hwnd.is_null()).then_some(Self(hwnd))
         }
-    }
-
-    /// Writes Unicode text to the active input desktop's clipboard.
-    pub fn write_text(text: &str) -> bool {
-        let owned = text.to_string();
-        thread::spawn(move || {
-            crate::win_input::attach_input_desktop();
-            let mut wide: Vec<u16> = owned.encode_utf16().collect();
-            wide.push(0);
-            let byte_len = wide.len() * std::mem::size_of::<u16>();
-
-            unsafe {
-                if !open_clipboard_retry() {
-                    return false;
-                }
-                EmptyClipboard();
-                let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len);
-                if hmem.is_null() {
-                    CloseClipboard();
-                    return false;
-                }
-                let dest = GlobalLock(hmem) as *mut u16;
-                if dest.is_null() {
-                    CloseClipboard();
-                    return false;
-                }
-                ptr::copy_nonoverlapping(wide.as_ptr(), dest, wide.len());
-                GlobalUnlock(hmem);
-
-                let ok = !SetClipboardData(CF_UNICODETEXT, hmem).is_null();
-                CloseClipboard();
-                ok
+        unsafe fn open(&self) -> bool {
+            for _ in 0..8 {
+                if OpenClipboard(self.0) != 0 { return true; }
+                thread::sleep(Duration::from_millis(15));
             }
-        })
-        .join()
-        .unwrap_or(false)
+            false
+        }
+    }
+    impl Drop for ClipboardWindow {
+        fn drop(&mut self) { unsafe { DestroyWindow(self.0); } }
     }
 
-    /// Writes raw `CF_DIB` bitmap bytes to the active input desktop's clipboard.
-    pub fn write_image_dib(dib: &[u8]) -> bool {
-        if dib.is_empty() || dib.len() > MAX_IMAGE_BYTES {
-            return false;
+    struct PreparedFormat(u32, *mut core::ffi::c_void);
+    impl PreparedFormat {
+        unsafe fn new(id: u32, bytes: &[u8]) -> Option<Self> {
+            let handle = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes.len());
+            if handle.is_null() { return None; }
+            let data = GlobalLock(handle) as *mut u8;
+            if data.is_null() { GlobalFree(handle); return None; }
+            ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len());
+            GlobalUnlock(handle);
+            Some(Self(id,handle))
         }
-        let owned = dib.to_vec();
+    }
+    impl Drop for PreparedFormat {
+        fn drop(&mut self) { unsafe {
+            if !self.1.is_null() { GlobalFree(self.1); }
+        } }
+    }
+
+    /// Clear once and publish every format before releasing the clipboard lock.
+    pub fn write_formats(formats: &[ClipboardFormat]) -> bool {
+        if !valid_formats(formats) { return false; }
+        let formats = formats.to_vec();
         thread::spawn(move || {
             crate::win_input::attach_input_desktop();
             unsafe {
-                if !open_clipboard_retry() {
-                    return false;
+                let Some(window) = ClipboardWindow::new() else { return false };
+                let mut prepared = Vec::new();
+                for name in FORMAT_NAMES {
+                    if let Some(f) = formats.iter().find(|f| f.name == *name) {
+                        let id = format_id(name);
+                        if id == 0 { return false; }
+                        let Some(block) = PreparedFormat::new(id,&f.data) else { return false };
+                        prepared.push(block);
+                    }
                 }
-                EmptyClipboard();
-                let hmem = GlobalAlloc(GMEM_MOVEABLE, owned.len());
-                if hmem.is_null() {
-                    CloseClipboard();
-                    return false;
+                if !window.open() { return false; }
+                if EmptyClipboard() == 0 { CloseClipboard(); return false; }
+                let mut ok = true;
+                for block in &mut prepared {
+                    if SetClipboardData(block.0,block.1).is_null() { ok = false; }
+                    else { block.1 = ptr::null_mut(); }
                 }
-                let dest = GlobalLock(hmem) as *mut u8;
-                if dest.is_null() {
-                    CloseClipboard();
-                    return false;
-                }
-                ptr::copy_nonoverlapping(owned.as_ptr(), dest, owned.len());
-                GlobalUnlock(hmem);
-
-                let ok = !SetClipboardData(CF_DIB, hmem).is_null();
                 CloseClipboard();
                 ok
             }
-        })
-        .join()
-        .unwrap_or(false)
+        }).join().unwrap_or(false)
     }
 
     /// Places a list of local file paths onto the active input desktop's clipboard as `CF_HDROP`.
@@ -539,7 +597,8 @@ mod platform {
         thread::spawn(move || {
             crate::win_input::attach_input_desktop();
             unsafe {
-                if !open_clipboard_retry() {
+                let Some(window) = ClipboardWindow::new() else { return false };
+                if !window.open() {
                     return false;
                 }
                 EmptyClipboard();
@@ -593,23 +652,14 @@ mod platform {
     pub fn read_content() -> Option<ClipboardContent> {
         None
     }
-    pub fn read_text() -> Option<String> {
-        None
-    }
-    pub fn write_text(_text: &str) -> bool {
-        false
-    }
-    pub fn write_image_dib(_dib: &[u8]) -> bool {
-        false
-    }
+    pub fn write_formats(_formats: &[super::ClipboardFormat]) -> bool { false }
     pub fn write_files(_paths: &[PathBuf]) -> bool {
         false
     }
 }
 
 pub use platform::{
-    active_sequence_number, read_content, read_text, sequence_number, write_files, write_image_dib,
-    write_text,
+    active_sequence_number, read_content, sequence_number, write_files, write_formats,
 };
 
 #[cfg(test)]
@@ -622,4 +672,28 @@ mod tests {
         assert_eq!(sanitize_file_name("vacation video.mp4"), "vacation video.mp4");
         assert_eq!(sanitize_file_name("///"), "file.bin");
     }
+
+    #[test]
+    fn excel_formats_preserve_text_and_use_text_for_older_peers() {
+        let text = "نام\tعدد\r\nآزمایش\t۱۲۳\r\n";
+        let mut formats = text_formats(text);
+        formats.extend(image_formats(&[0,1,2,3]));
+        formats.push(ClipboardFormat { name: "HTML Format".into(), data: b"<table></table>\0".to_vec() });
+        assert!(valid_formats(&formats));
+        assert_eq!(formats_message(formats.clone(),4,false), Some(Message::ClipboardText { text: text.into(), seq: 4 }));
+        assert_eq!(formats_message(formats.clone(),4,true), Some(Message::ClipboardBundle { formats: formats.clone(), seq: 4 }));
+        let h = formats_hash(&formats);
+        formats.reverse();
+        assert_eq!(formats_hash(&formats),h);
+        formats[0].data.push(1);
+        assert_ne!(formats_hash(&formats),h);
+        let mut duplicate = text_formats(text);
+        duplicate.extend(text_formats(text));
+        assert!(!valid_formats(&duplicate));
+        assert!(!valid_formats(&[ClipboardFormat { name: "CF_UNICODETEXT".into(), data: vec![1,2,3] }]));
+        assert!(!valid_formats(&[ClipboardFormat { name: "Ole Private Data".into(), data: vec![1] }]));
+    }
 }
+
+#[cfg(all(test, windows))]
+mod windows_test;

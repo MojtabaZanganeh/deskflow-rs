@@ -8,7 +8,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.26"
+version = "0.3.27"
 edition = "2021"
 license = "GPL-2.0-only"
 authors = ["Deskflow RS Contributors"]
@@ -45,3 +45,7 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+
+[patch.crates-io]
+# Keep the Windows hidden-window event loop sleeping between tray events.
+eframe = { path = "vendor/eframe-0.31.1" }

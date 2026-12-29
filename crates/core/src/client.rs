@@ -137,6 +137,7 @@ fn run_client_session(
         &mut stream,
         &Message::Hello {
             version: PROTOCOL_VERSION,
+            clipboard_bundle: true,
             name: config.screen_name.clone(),
             width: bounds.width,
             height: bounds.height,
@@ -158,9 +159,10 @@ fn run_client_session(
         Err(_) => return false,
     };
 
-    let (server_name, srv_w, srv_h, srv_langs, srv_active, language_only) = match ack {
+    let (server_name, srv_w, srv_h, srv_langs, srv_active, language_only, clipboard_bundle) = match ack {
         Message::HelloAck {
             accepted: true,
+            clipboard_bundle,
             language_only,
             server_name,
             width,
@@ -168,7 +170,7 @@ fn run_client_session(
             installed_langs,
             active_lang,
             ..
-        } => (server_name, width, height, installed_langs, active_lang, language_only),
+        } => (server_name, width, height, installed_langs, active_lang, language_only, clipboard_bundle),
         Message::HelloAck { reason, .. } => {
             if let Ok(mut s) = state.lock() {
                 s.run_state = RunState::Error;
@@ -535,28 +537,21 @@ fn run_client_session(
                         }
                     }
                 }
-                Message::ClipboardText { text, .. } if config.share_clipboard() => {
-                    let h = clipboard::content_hash(text.as_bytes());
-                    if h != last_clip_hash && clipboard::write_text(&text) {
+                Message::ClipboardText { .. } | Message::ClipboardImage { .. } | Message::ClipboardBundle { .. }
+                    if config.share_clipboard() => {
+                    let formats = match msg {
+                        Message::ClipboardText { text, .. } => clipboard::text_formats(&text),
+                        Message::ClipboardImage { dib, .. } => clipboard::image_formats(&dib),
+                        Message::ClipboardBundle { formats, .. } => formats,
+                        _ => unreachable!(),
+                    };
+                    let h = clipboard::formats_hash(&formats);
+                    if h != last_clip_hash && clipboard::write_formats(&formats) {
                         last_clip_hash = h;
                         last_clip_seq = clipboard::sequence_number();
                         if let Ok(mut s) = state.lock() {
                             s.clipboard_syncs += 1;
-                        }
-                    }
-                }
-                Message::ClipboardImage { dib, .. } if config.share_clipboard() => {
-                    let h = clipboard::content_hash(&dib);
-                    if h != last_clip_hash && clipboard::write_image_dib(&dib) {
-                        last_clip_hash = h;
-                        last_clip_seq = clipboard::sequence_number();
-                        let kb = dib.len() / 1024;
-                        if let Ok(mut s) = state.lock() {
-                            s.clipboard_syncs += 1;
-                            s.push_log(
-                                LogLevel::Info,
-                                format!("Clipboard image synced from server ({} KB)", kb),
-                            );
+                            s.push_log(LogLevel::Info, format!("Clipboard synced from server ({} formats)", formats.len()));
                         }
                     }
                 }
@@ -623,44 +618,22 @@ fn run_client_session(
             last_clip_poll = Instant::now();
             let seq = clipboard::sequence_number();
             if seq != last_clip_seq {
-                last_clip_seq = seq;
                 if let Some(content) = clipboard::read_content() {
+                    last_clip_seq = clipboard::sequence_number();
                     match content {
-                        clipboard::ClipboardContent::Text(text) => {
-                            let h = clipboard::content_hash(text.as_bytes());
-                            if !text.is_empty() && h != last_clip_hash {
-                                last_clip_hash = h;
-                                send_msg(&Message::ClipboardText {
-                                    text,
-                                    seq: clip_msg_seq,
-                                });
-                                clip_msg_seq += 1;
-                                if let Ok(mut s) = state.lock() {
-                                    s.clipboard_syncs += 1;
-                                }
-                            }
-                        }
-                        clipboard::ClipboardContent::ImageDib(dib) => {
-                            let h = clipboard::content_hash(&dib);
+                        clipboard::ClipboardContent::Formats(formats) => {
+                            let h = clipboard::formats_hash(&formats);
                             if h != last_clip_hash {
-                                last_clip_hash = h;
-                                let kb = dib.len() / 1024;
-                                let msg = Message::ClipboardImage {
-                                    dib,
-                                    seq: clip_msg_seq,
-                                };
-                                clip_msg_seq += 1;
-                                let w = Arc::clone(&writer);
-                                let session = Arc::downgrade(&clip_session);
-                                thread::spawn(move || {
-                                    w.send_clipboard(&msg, &session);
-                                });
-                                if let Ok(mut s) = state.lock() {
-                                    s.clipboard_syncs += 1;
-                                    s.push_log(
-                                        LogLevel::Info,
-                                        format!("Sent clipboard image ({} KB) to server", kb),
-                                    );
+                                let count = formats.len();
+                                if let Some(msg) = clipboard::formats_message(formats, clip_msg_seq, clipboard_bundle) {
+                                    clip_msg_seq += 1;
+                                    if send_msg(&msg) {
+                                        last_clip_hash = h;
+                                        if let Ok(mut s) = state.lock() {
+                                            s.clipboard_syncs += 1;
+                                            s.push_log(LogLevel::Info, format!("Sent clipboard ({} formats) to server", count));
+                                        }
+                                    }
                                 }
                             }
                         }

@@ -47,11 +47,19 @@ impl MouseBtn {
 /// High-frequency input events (`MouseMoveRel`, `MouseMoveAbs`, `MouseButton`,
 /// `MouseWheel`, `KeyEvent`, `KeepAlive`) use compact binary payloads inside
 /// `codec.rs`, while low-frequency structured messages use UTF-8 JSON payloads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardFormat {
+    pub name: String,
+    pub data: Vec<u8>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Message {
     /// Sent by client immediately after connecting.
     Hello {
         version: u16,
+        #[serde(default)]
+        clipboard_bundle: bool,
         name: String,
         width: i32,
         height: i32,
@@ -62,6 +70,8 @@ pub enum Message {
     /// Sent by server in response to `Hello`.
     HelloAck {
         accepted: bool,
+        #[serde(default)]
+        clipboard_bundle: bool,
         #[serde(default)]
         language_only: bool,
         server_name: String,
@@ -137,6 +147,9 @@ pub enum Message {
 
     /// Raw Windows `CF_DIB` bitmap bytes (screenshots, copied browser/app images).
     ClipboardImage { dib: Vec<u8>, seq: u64 },
+
+    /// All supported representations of one clipboard copy, applied together.
+    ClipboardBundle { formats: Vec<ClipboardFormat>, seq: u64 },
 
     /// Begins streaming a copied file (video, image, etc.) from `CF_HDROP`.
     ClipboardFileBegin {

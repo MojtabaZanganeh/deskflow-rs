@@ -113,7 +113,6 @@ pub struct TrayHandle {
 }
 
 impl TrayHandle {
-    #[cfg(test)]
     pub fn disconnected() -> Self {
         Self {
             rx: mpsc::channel().1,

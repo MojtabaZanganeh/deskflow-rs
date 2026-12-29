@@ -78,6 +78,7 @@ pub struct DeskflowApp {
     engine: EngineHandle,
     tray: TrayHandle,
     allow_quit: bool,
+    hidden: bool,
     window_mode: WindowMode,
     tab: NavTab,
     port_text: String,
@@ -205,6 +206,7 @@ impl DeskflowApp {
             engine,
             tray,
             allow_quit: false,
+            hidden: false,
             window_mode: WindowMode::Compact,
             tab: NavTab::Overview,
             port_text,
@@ -226,6 +228,10 @@ impl DeskflowApp {
         }
 
         app
+    }
+
+    pub fn set_initial_hidden(&mut self, hidden: bool) {
+        self.hidden = hidden;
     }
 
     fn start_update_check(&mut self, ctx: Option<egui::Context>) {
@@ -475,6 +481,7 @@ impl eframe::App for DeskflowApp {
         while let Ok(ev) = self.tray.rx.try_recv() {
             match ev {
                 TrayEvent::Show => {
+                    self.hidden = false;
                     self.set_window_mode(ctx, WindowMode::Compact);
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -509,6 +516,7 @@ impl eframe::App for DeskflowApp {
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.hidden = true;
         }
 
         // When the silent installer finishes launching, exit cleanly so files can be replaced.
@@ -548,6 +556,13 @@ impl eframe::App for DeskflowApp {
             } else {
                 ctx.request_repaint_after(std::time::Duration::from_millis(40));
             }
+        }
+
+        if self.hidden || ctx.input(|i| i.viewport().minimized.unwrap_or(false)) {
+            // The sharing engine runs separately. Hidden UI needs only tray,
+            // update-completion and service-state handling, with no rendering.
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+            return;
         }
 
         let pulse_phase = (now * 0.75).fract() as f32;
@@ -593,8 +608,8 @@ impl eframe::App for DeskflowApp {
             || is_updating
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(
-                if self.is_active_running(&snap) || self.restarting_until.is_some() || is_updating {
-                    60
+                if self.restarting_until.is_some() || is_updating {
+                    100
                 } else {
                     250
                 },

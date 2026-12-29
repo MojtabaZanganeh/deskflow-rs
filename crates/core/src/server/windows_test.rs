@@ -55,7 +55,7 @@ fn peer(engine: &EngineHandle, port: u16) -> TcpStream {
     prepare_handshake(&stream).unwrap();
     write_magic(&mut stream).unwrap();
     write_message(&mut stream, &Message::Hello {
-        version: PROTOCOL_VERSION, name: CLIENT.into(), width: 1440, height: 900,
+        version: PROTOCOL_VERSION, clipboard_bundle: true, name: CLIENT.into(), width: 1440, height: 900,
         installed_langs: vec![], active_lang: 0,
     }).unwrap();
     read_magic(&mut stream).unwrap();
