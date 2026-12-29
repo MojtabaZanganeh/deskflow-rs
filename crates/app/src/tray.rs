@@ -136,7 +136,7 @@ impl TrayHandle {
 
     pub fn bring_main_window_to_front() {
         #[cfg(windows)]
-        platform::show_main_window();
+        platform::request_show_main_window();
     }
 }
 
@@ -177,6 +177,7 @@ mod platform {
     use super::{build_app_icon_rgba, TrayEvent, WINDOW_TITLE};
 
     const WM_TRAY_ICON: u32 = WM_USER + 101;
+    const WM_SHOW_MAIN_WINDOW: u32 = WM_USER + 102;
     const TRAY_UID: u32 = 1;
 
     const CMD_SHOW: usize = 1001;
@@ -264,6 +265,18 @@ mod platform {
                 ShowWindow(hwnd, SW_SHOW);
                 ShowWindow(hwnd, SW_RESTORE);
                 SetForegroundWindow(hwnd);
+            }
+        }
+    }
+
+    pub fn request_show_main_window() {
+        let class = to_wide("DeskflowRSTrayWindowClass");
+        unsafe {
+            let hwnd = FindWindowW(class.as_ptr(), ptr::null());
+            if !hwnd.is_null() {
+                PostMessageW(hwnd, WM_SHOW_MAIN_WINDOW, 0, 0);
+            } else {
+                show_main_window();
             }
         }
     }
@@ -393,6 +406,11 @@ mod platform {
         lparam: LPARAM,
     ) -> LRESULT {
         let taskbar_created = WM_TASKBAR_CREATED.load(Ordering::SeqCst);
+        if msg == WM_SHOW_MAIN_WINDOW {
+            show_main_window();
+            emit(TrayEvent::Show);
+            return 0;
+        }
         if taskbar_created != 0 && msg == taskbar_created {
             TRAY_NID.with(|cell| {
                 if let Some(nid) = cell.borrow().as_ref() {

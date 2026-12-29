@@ -46,7 +46,9 @@ fn clipboard_is(expected: &[ClipboardFormat]) -> bool {
 
 fn next_clipboard(stream: &mut TcpStream) -> Message {
     stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(6);
     loop {
+        assert!(Instant::now() < deadline, "clipboard frame missing while peer sends other messages");
         match read_message(stream).unwrap() {
             msg @ (Message::ClipboardBundle{..}|Message::ClipboardText{..}) => return msg,
             Message::KeepAlive {ts_ms} => write_message(stream,&Message::KeepAliveAck{ts_ms}).unwrap(),
@@ -60,7 +62,9 @@ fn next_clipboard(stream: &mut TcpStream) -> Message {
 fn windows_clipboard_bundle_round_trips() {
     assert_eq!(std::env::var("RUNNER_ENVIRONMENT").as_deref(),Ok("github-hosted"));
     let formats = fixture();
+    eprintln!("clipboard fixture write");
     assert!(write_formats(&formats));
+    eprintln!("clipboard fixture read");
     assert!(clipboard_is(&formats));
     assert_eq!(read_text().unwrap(),"نام\tعدد\r\nآزمایش\t۱۲۳\r\n");
     // Invalid packets must leave the existing clipboard untouched.
@@ -69,6 +73,7 @@ fn windows_clipboard_bundle_round_trips() {
 
     // Exercise both production engines against the same external TCP peer.
     for role in [AppRole::Server,AppRole::Client] {
+        eprintln!("clipboard engine {role:?} setup");
         assert!(write_text("before session"));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -100,20 +105,29 @@ fn windows_clipboard_bundle_round_trips() {
             peer
         };
         wait(||engine.snapshot().peers.len()==1);
+        eprintln!("clipboard engine {role:?} connected");
+        // Wait for the engine loop to initialize before changing the clipboard.
+        write_message(&mut peer, &Message::KeepAlive { ts_ms: 42 }).unwrap();
+        loop {
+            if matches!(read_message(&mut peer).unwrap(), Message::KeepAliveAck { ts_ms: 42 }) { break; }
+        }
         // Reading all local formats must result in one network frame.
         assert!(write_formats(&formats));
         let Message::ClipboardBundle{formats:sent,..}=next_clipboard(&mut peer) else {panic!("bundle not negotiated")};
         assert_eq!(formats_hash(&sent),formats_hash(&formats));
+        eprintln!("clipboard engine {role:?} sent bundle");
         assert!(write_text("replace before receiving"));
         let _=next_clipboard(&mut peer);
         let count=engine.snapshot().clipboard_syncs;
         write_message(&mut peer,&Message::ClipboardBundle{formats:formats.clone(),seq:100}).unwrap();
         wait(||engine.snapshot().clipboard_syncs>count&&clipboard_is(&formats));
+        eprintln!("clipboard engine {role:?} received bundle");
         let count=engine.snapshot().clipboard_syncs;
         thread::sleep(Duration::from_millis(700));
         assert_eq!(engine.snapshot().clipboard_syncs,count,"received bundle echoed back");
         assert_eq!(read_text().unwrap(),"نام\tعدد\r\nآزمایش\t۱۲۳\r\n");
         engine.stop();
+        eprintln!("clipboard engine {role:?} stopped");
     }
     assert!(write_text("clipboard test complete"));
 }

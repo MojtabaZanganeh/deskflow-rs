@@ -174,6 +174,10 @@ fn run_service_agent() {
     }
 }
 
+fn minimized_launch(args: &[String]) -> bool {
+    args.iter().any(|arg| arg == "--minimized" || arg == "-m")
+}
+
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     #[cfg(windows)]
@@ -187,16 +191,18 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
-    // Enforce single running GUI instance
+    let launched_minimized = minimized_launch(&args);
+    // A duplicate login launch must preserve the existing window's visibility.
     let _single_instance = match startup::acquire_single_instance() {
         Some(guard) => guard,
         None => {
-            TrayHandle::bring_main_window_to_front();
+            if !launched_minimized {
+                TrayHandle::bring_main_window_to_front();
+            }
             return Ok(());
         }
     };
 
-    let launched_minimized = args.iter().any(|a| a == "--minimized" || a == "-m");
     let cfg_path = if service_ctl::is_service_running() {
         AppConfig::shared_path()
     } else {
@@ -238,6 +244,15 @@ fn main() -> eframe::Result<()> {
 mod tests {
     use super::*;
     use deskflow_rs_protocol::LanguageSyncMode;
+
+    #[test]
+    fn login_launches_keep_an_existing_window_hidden() {
+        let args = |flag: &str| vec!["deskflow-rs.exe".into(), flag.into()];
+        assert!(minimized_launch(&args("--minimized")));
+        assert!(minimized_launch(&args("-m")));
+        assert!(!minimized_launch(&args("")));
+        assert!(!minimized_launch(&args("--service-agent")));
+    }
 
     #[test]
     fn partial_saves_keep_the_last_valid_config_and_retry() {

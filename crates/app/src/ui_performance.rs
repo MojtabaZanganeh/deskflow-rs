@@ -1,8 +1,29 @@
 //! Run only on an isolated Windows Actions runner, without user config or engines.
 use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::FILETIME;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, IsIconic, IsWindowVisible};
+
+const PROBE_TITLE: &str = "Deskflow RS UI performance check";
+
+fn window_state() -> Option<(bool, bool)> {
+    let title: Vec<_> = PROBE_TITLE.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        let window = FindWindowW(std::ptr::null(), title.as_ptr());
+        (!window.is_null()).then(|| (IsWindowVisible(window) != 0, IsIconic(window) != 0))
+    }
+}
+
+fn observe_hidden(duration: Duration) -> usize {
+    let end = Instant::now() + duration;
+    let mut visible_samples = 0;
+    while Instant::now() < end {
+        if matches!(window_state(), Some((true, _))) { visible_samples += 1; }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    visible_samples
+}
 
 struct Probe {
     app: crate::ui::DeskflowApp,
@@ -39,7 +60,7 @@ pub fn run() -> eframe::Result<()> {
     let frames = Arc::new(AtomicUsize::new(0));
     let report = Arc::new(std::sync::Mutex::new(None));
     let output = Arc::clone(&report);
-    eframe::run_native("Deskflow RS UI performance check", eframe::NativeOptions {
+    eframe::run_native(PROBE_TITLE, eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_visible(false).with_inner_size([460.0,594.0]),
         ..Default::default()
     }, Box::new(move |cc| {
@@ -53,31 +74,34 @@ pub fn run() -> eframe::Result<()> {
         let probe = Probe { app, visible: visible.clone(), done: done.clone(), frames: frames.clone() };
         let ctx = cc.egui_ctx.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_secs(1));
+            let mut startup_visible_samples = observe_hidden(Duration::from_secs(1));
             let start_cpu = cpu_ms();
             let start_frames = frames.load(Ordering::SeqCst);
-            std::thread::sleep(Duration::from_secs(2));
+            startup_visible_samples += observe_hidden(Duration::from_secs(2));
             let hidden_cpu_ms = cpu_ms() - start_cpu;
             let hidden_frames = frames.load(Ordering::SeqCst) - start_frames;
+            let startup_hidden = startup_visible_samples == 0 && window_state() == Some((false, false));
             let prior = frames.load(Ordering::SeqCst);
             visible.store(true, Ordering::SeqCst);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             std::thread::sleep(Duration::from_secs(1));
-            let restored = frames.load(Ordering::SeqCst) > prior;
+            let restored = frames.load(Ordering::SeqCst) > prior && window_state() == Some((true, false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
             std::thread::sleep(Duration::from_millis(500));
+            let minimized = matches!(window_state(), Some((_, true)));
             let start_cpu = cpu_ms();
             std::thread::sleep(Duration::from_secs(2));
             let minimized_cpu_ms = cpu_ms() - start_cpu;
             let prior = frames.load(Ordering::SeqCst);
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             std::thread::sleep(Duration::from_secs(1));
-            let restored_again = frames.load(Ordering::SeqCst) > prior;
+            let restored_again = frames.load(Ordering::SeqCst) > prior && window_state() == Some((true, false));
             let passed = hidden_cpu_ms < 400.0 && minimized_cpu_ms < 400.0
-                && hidden_frames > 0 && hidden_frames <= 16 && restored && restored_again;
+                && hidden_frames > 0 && hidden_frames <= 16 && startup_hidden && minimized && restored && restored_again;
             let result = serde_json::json!({ "passed": passed, "hidden_cpu_ms_per_2s": hidden_cpu_ms,
                 "minimized_cpu_ms_per_2s": minimized_cpu_ms, "hidden_frames_per_2s": hidden_frames,
-                "restored": restored, "restored_again": restored_again });
+                "startup_hidden": startup_hidden, "startup_visible_samples": startup_visible_samples,
+                "minimized": minimized, "restored": restored, "restored_again": restored_again });
             let _ = std::fs::create_dir_all("dist");
             std::fs::write("dist/ui-performance.json", result.to_string()).unwrap();
             *output.lock().unwrap() = Some(passed);

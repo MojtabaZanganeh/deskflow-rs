@@ -22,6 +22,7 @@
 - **UTF-8 Clipboard Sync:** Bidirectional text sync (Persian, English, full Unicode).
 - **Excel and formatted clipboard:** Transfers Unicode text, HTML, RTF, Excel BIFF/XML, and bitmap representations together. Excel can paste editable cells while other apps can use text or an image. Update both PCs for multiple-format transfer. Older peers receive plain text when available.
 - **Background CPU usage:** The Windows UI sleeps while hidden or minimized and keeps tray restore responsive. Automated Windows checks measure hidden/minimized CPU time and verify restoring the window.
+- **Start in tray** keeps the native window hidden through its first rendered frame. Repeated Windows login launches preserve the existing window's visibility.
 
 ---
 
